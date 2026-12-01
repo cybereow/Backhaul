@@ -32,6 +32,7 @@ func TestDialBackoffProgressionAndReset(t *testing.T) {
 			t.Fatalf("step %d: unexpected regression %v after %v", i, d, prev)
 		}
 		prev = d
+		now = now.Add(d)
 	}
 
 	b.onSuccess()

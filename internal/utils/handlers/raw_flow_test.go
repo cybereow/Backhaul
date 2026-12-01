@@ -442,3 +442,38 @@ func TestRawFlowMoveRacingTheEndOfTheFlow(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A drain timeout during Swap must tear down both pumps cleanly instead of
+// leaving inPump parked on f.in.resume forever.
+func TestRawFlowSwapDrainTimeoutDoesNotHang(t *testing.T) {
+	old := swapTimeout
+	swapTimeout = 120 * time.Millisecond
+	defer func() { swapTimeout = old }()
+
+	p := newFlowPair(t, false)
+	defer p.cli.Close()
+
+	c2, s2 := tcpPair(t)
+	defer c2.Close()
+	go func() {
+		var hdr [9]byte
+		if _, err := io.ReadFull(c2, hdr[:]); err != nil {
+			return
+		}
+		// Claim 65536 bytes were sent on the old tunnel, which never arrive,
+		// so inPump blocks in io.CopyN until swapTimeout fires.
+		var reply [9]byte
+		reply[6] = 1
+		_, _ = c2.Write(reply[:])
+	}()
+
+	err := p.srv.Swap(&RawTunnel{Conn: s2, Born: time.Now()})
+	require.Error(t, err)
+	require.True(t, errorsIs(err, ErrFlowCut), "expected ErrFlowCut, got %v", err)
+
+	select {
+	case <-p.srv.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("RawFlow.Run did not exit after swap drain timeout")
+	}
+}

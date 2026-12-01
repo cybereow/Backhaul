@@ -56,6 +56,11 @@ type Config struct {
 	// MaxStreamBuffer is used to control the maximum
 	// number of data per stream
 	MaxStreamBuffer int
+
+	// DynamicGrant shares MaxReceiveBuffer dynamically across active streams,
+	// reclaims idle stream windows, and bounds session grants by delivered rate.
+	// Off by default (streams keep their full configured MaxStreamBuffer).
+	DynamicGrant bool
 }
 
 // DefaultConfig is used to return a default configuration

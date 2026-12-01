@@ -167,7 +167,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	go s.shaperLoop()
 	go s.recvLoop()
 	go s.sendLoop()
-	if config.Version == 2 {
+	if config.Version == 2 && config.DynamicGrant {
 		go s.grantLoop()
 	}
 	if !config.KeepAliveDisabled {

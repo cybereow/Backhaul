@@ -152,6 +152,24 @@ func (f *RawFlow) setTun(t *RawTunnel) {
 
 func (f *RawFlow) logf() *logrus.Logger { return f.cfg.Logger }
 
+func (f *RawFlow) sendPaused(ch chan<- int64, seg int64) bool {
+	select {
+	case ch <- seg:
+		return true
+	case <-f.ctx.Done():
+		return false
+	}
+}
+
+func (f *RawFlow) waitResume(ch <-chan resumeCmd) (resumeCmd, bool) {
+	select {
+	case cmd := <-ch:
+		return cmd, true
+	case <-f.ctx.Done():
+		return resumeCmd{}, false
+	}
+}
+
 // Close ends the flow at once, closing every connection it holds.
 func (f *RawFlow) Close() { f.teardown() }
 
@@ -224,8 +242,16 @@ func (f *RawFlow) outPump() {
 		case isTimeout(err) && f.out.pauseReq.Load():
 			f.app.SetReadDeadline(time.Time{})
 			f.out.pauseReq.Store(false)
-			f.out.paused <- seg
-			if cmd := <-f.out.resume; cmd.tun != nil {
+			if !f.sendPaused(f.out.paused, seg) {
+				f.teardown()
+				return
+			}
+			cmd, ok := f.waitResume(f.out.resume)
+			if !ok {
+				f.teardown()
+				return
+			}
+			if cmd.tun != nil {
 				t, seg = cmd.tun, 0
 			}
 		default:
@@ -261,8 +287,15 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 		case isTimeout(err) && f.in.pauseReq.Load():
 			t.Conn.SetReadDeadline(time.Time{})
 			f.in.pauseReq.Store(false)
-			f.in.paused <- seg
-			cmd := <-f.in.resume
+			if !f.sendPaused(f.in.paused, seg) {
+				f.teardown()
+				return
+			}
+			cmd, ok := f.waitResume(f.in.resume)
+			if !ok {
+				f.teardown()
+				return
+			}
 			for {
 				if cmd.drain > 0 { // what the peer sent on this tunnel that has not arrived yet
 					m, err := io.CopyN(f.app, t.Conn, cmd.drain)
@@ -277,8 +310,15 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 				if !cmd.park {
 					break
 				}
-				f.in.paused <- seg // drained: stop again until the move is decided
-				cmd = <-f.in.resume
+				if !f.sendPaused(f.in.paused, seg) { // drained: stop again until the move is decided
+					f.teardown()
+					return
+				}
+				cmd, ok = f.waitResume(f.in.resume)
+				if !ok {
+					f.teardown()
+					return
+				}
 			}
 			if cmd.tun != nil {
 				t, seg = cmd.tun, 0
@@ -319,8 +359,12 @@ func (f *RawFlow) pause(d *dir, kick func(), deadline time.Time) (count int64, o
 		go func() { // give up, but never leave the pump parked
 			select {
 			case <-d.paused:
-				d.resume <- resumeCmd{}
+				select {
+				case d.resume <- resumeCmd{}:
+				case <-f.ctx.Done():
+				}
 			case <-d.finished:
+			case <-f.ctx.Done():
 			}
 		}()
 		return 0, false
@@ -428,6 +472,17 @@ func (f *RawFlow) swap(t2 *RawTunnel) error {
 		timer.Stop()
 		return cut("draining the old connection", errors.New("the flow ended"))
 	case <-timer.C:
+		go func() {
+			select {
+			case <-f.in.paused:
+				select {
+				case f.in.resume <- resumeCmd{}:
+				case <-f.ctx.Done():
+				}
+			case <-f.in.finished:
+			case <-f.ctx.Done():
+			}
+		}()
 		return cut("draining the old connection", errors.New("timed out"))
 	}
 

@@ -13,6 +13,7 @@ func grantPair(t *testing.T, session, stream int) (cli, srv *Session) {
 	t.Helper()
 	cfg := DefaultConfig()
 	cfg.Version = 2
+	cfg.DynamicGrant = true
 	cfg.MaxReceiveBuffer = session
 	cfg.MaxStreamBuffer = stream
 	a, b := net.Pipe()
@@ -455,5 +456,46 @@ func TestStallReportNamesAWriterWaitingForWindow(t *testing.T) {
 	}
 	if StallReport(time.Hour, 4) != "" {
 		t.Fatal("a report was made for waits that have not lasted that long")
+	}
+}
+
+func TestDefaultConfigKeepsFullConfiguredStreamWindow(t *testing.T) {
+	const session, stream = 64 << 20, 16 << 20
+	cfg := DefaultConfig()
+	cfg.Version = 2
+	cfg.MaxReceiveBuffer = session
+	cfg.MaxStreamBuffer = stream
+	a, b := net.Pipe()
+	cli, err := Client(a, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv, err := Server(b, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	w, err := cli.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := srv.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadUint32(&w.peerWindow) != stream {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected full configured window %d, got %d", stream, atomic.LoadUint32(&w.peerWindow))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -30,13 +30,15 @@ func (c *WsTransport) rawProbeLoop() {
 	if interval == 0 {
 		interval = time.Minute
 	}
-	retry := interval / 6
-	if retry < 50*time.Millisecond {
-		retry = 50 * time.Millisecond
+	baseRetry := interval / 6
+	if baseRetry < 50*time.Millisecond {
+		baseRetry = 50 * time.Millisecond
 	}
+	maxRetry := max(2*interval, baseRetry)
 	unsupported := interval * 10 // a server that does not know the path: ask rarely
 
 	var wait time.Duration // the first round runs at once: the pool waits for it
+	fails := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -67,11 +69,15 @@ func (c *WsTransport) rawProbeLoop() {
 		c.rawFirstDone()
 		switch {
 		case allOK:
+			fails = 0
 			wait = interval + time.Duration(rand.Int63n(int64(interval/5)+1))
 		case anyUnsupported:
+			fails = 0
 			wait = unsupported
 		default:
-			wait = retry
+			fails++
+			shift := min(fails-1, 4)
+			wait = min(baseRetry<<shift, maxRetry)
 		}
 	}
 }
@@ -173,15 +179,25 @@ func (c *WsTransport) rawCaps() byte { return handlers.CapRawResume }
 
 // resumeRawFlow runs the client's side of a move: the server has handed this
 // connection to the flow it names.
-func (c *WsTransport) resumeRawFlow(conn *network.WebSocketConn, id string) {
+func (c *WsTransport) resumeRawFlow(g *wsGeneration, conn *network.WebSocketConn, id string) {
 	v, ok := c.rawFlows.Load(id)
 	if !ok {
 		c.logger.Debugf("a move was asked for flow %s, which is not running here", id)
 		conn.Close()
 		return
 	}
+	flow := v.(*handlers.RawFlow)
 	left, raw := conn.Detach()
-	if err := v.(*handlers.RawFlow).Swap(&handlers.RawTunnel{Conn: raw, Left: left, Born: time.Now()}); err != nil {
-		c.logger.Debugf("move of flow %s: %v", id, err)
+	if !g.own(raw) {
+		return
 	}
+	if err := flow.Swap(&handlers.RawTunnel{Conn: raw, Left: left, Born: time.Now()}); err != nil {
+		g.release(raw)
+		c.logger.Debugf("move of flow %s: %v", id, err)
+		return
+	}
+	go func() {
+		<-flow.Done()
+		g.release(raw)
+	}()
 }

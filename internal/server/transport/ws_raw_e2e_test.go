@@ -73,7 +73,11 @@ func startWsE2EOpts(t *testing.T, dest func(net.Conn), o e2eOpts) (string, *WsTr
 		o.pool = 8
 	}
 	if o.probeEvery == 0 {
-		o.probeEvery = 200 * time.Millisecond
+		if o.raw {
+			o.probeEvery = 200 * time.Millisecond
+		} else {
+			o.probeEvery = -1
+		}
 	}
 	logger := logrus.New()
 	logger.SetOutput(io.Discard)

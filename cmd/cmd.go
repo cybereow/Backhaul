@@ -141,29 +141,33 @@ func Run(configPath string, ctx context.Context) {
 
 	logger.Infof("%s", buildDescription())
 
-	// Size the Go runtime by the container, not by the machine under it.
-	limits := proclimits.Read()
-	procs, heap := proclimits.Apply(limits)
-	if limits.CPUs > 0 || limits.Memory > 0 {
-		logger.Infof("container limits: %.2f CPU core(s), %d MB memory (0 = none); the machine has %d core(s)", limits.CPUs, limits.Memory>>20, runtime.NumCPU())
-	}
-	if procs > 0 {
-		logger.Infof("running on %d thread(s) to stay within the CPU limit", procs)
-	}
-	if heap > 0 {
-		logger.Infof("keeping the heap under %d MB to stay within the memory limit", heap>>20)
-	}
-	// What flows may hold for replay follows the heap, however its limit was set;
-	// BACKHAUL_REPLAY_MB, when set, says it outright.
-	if total := handlers.ReplayBudgetFor(proclimits.HeapLimit()); total < handlers.ReplayBudgetTotal {
-		handlers.DefaultReplayBudget.SetTotal(total)
-		logger.Infof("replay buffers of all flows are held to %d MB to fit the heap limit", total>>20)
-	}
-	// So does what the streams of all sessions together may be granted to have in
-	// flight: sessions are limited one by one, and sixteen of them are not.
-	if hl := proclimits.HeapLimit(); hl > 0 {
-		smux.SetGlobalGrantBudget(hl / 4)
-		logger.Infof("receive windows of all streams together are held to %d MB to fit the heap limit", (hl/4)>>20)
+	// Size the Go runtime by the container only when opted in via auto_limit = true
+	// (or BACKHAUL_AUTO_LIMIT=1).
+	autoLimit := cfg.Server.AutoLimit || cfg.Client.AutoLimit || os.Getenv("BACKHAUL_AUTO_LIMIT") == "1"
+	if autoLimit {
+		limits := proclimits.Read()
+		procs, heap := proclimits.Apply(limits)
+		if limits.CPUs > 0 || limits.Memory > 0 {
+			logger.Infof("container limits: %.2f CPU core(s), %d MB memory (0 = none); the machine has %d core(s)", limits.CPUs, limits.Memory>>20, runtime.NumCPU())
+		}
+		if procs > 0 {
+			logger.Infof("running on %d thread(s) to stay within the CPU limit", procs)
+		}
+		if heap > 0 {
+			logger.Infof("keeping the heap under %d MB to stay within the memory limit", heap>>20)
+		}
+		// What flows may hold for replay follows the heap, however its limit was set;
+		// BACKHAUL_REPLAY_MB, when set, says it outright.
+		if total := handlers.ReplayBudgetFor(proclimits.HeapLimit()); total < handlers.ReplayBudgetTotal {
+			handlers.DefaultReplayBudget.SetTotal(total)
+			logger.Infof("replay buffers of all flows are held to %d MB to fit the heap limit", total>>20)
+		}
+		// So does what the streams of all sessions together may be granted to have in
+		// flight: sessions are limited one by one, and sixteen of them are not.
+		if hl := proclimits.HeapLimit(); hl > 0 {
+			smux.SetGlobalGrantBudget(hl / 4)
+			logger.Infof("receive windows of all streams together are held to %d MB to fit the heap limit", (hl/4)>>20)
+		}
 	}
 	if v := os.Getenv("BACKHAUL_REPLAY_MB"); v != "" {
 		if mb, err := strconv.Atoi(v); err == nil && mb > 0 {

@@ -188,6 +188,7 @@ func (s *Server) Start() {
 			ResumeWindow:         time.Duration(s.config.ResumeWindow) * time.Second,
 			WSFraming:            s.config.MuxWSFraming,
 			HalfClose:            s.config.MuxHalfClose,
+			AutoLimit:            s.config.AutoLimit,
 		}
 
 		wsMuxServer := transport.NewWSMuxServer(s.ctx, wsMuxConfig, s.logger)

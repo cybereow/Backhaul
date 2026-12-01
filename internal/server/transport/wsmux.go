@@ -359,6 +359,7 @@ type WsMuxConfig struct {
 	SO_SNDBUF            int           // socket send buffer forced on the server's accepted tunnel legs (0 = OS default)
 	WSFraming            bool          // mux_ws_framing: standards-framed legs, strict (a peer that does not offer backhaul-mux-v1 is rejected); false = legacy raw
 	HalfClose            bool          // mux_half_close: strict (an upgrade that does not offer the halfclose-v1 capability is rejected); non-promotable plain flows then use FlowPlainHC. Requires MuxVersion >= 2.
+	AutoLimit            bool          // auto_limit: opt-in container socket buffer clamping and smux dynamic rate-based window granting
 }
 
 func NewWSMuxServer(parentCtx context.Context, config *WsMuxConfig, logger *logrus.Logger) *WsMuxTransport {
@@ -390,6 +391,7 @@ func NewWSMuxServer(parentCtx context.Context, config *WsMuxConfig, logger *logr
 			MaxFrameSize:      config.MaxFrameSize,
 			MaxReceiveBuffer:  config.MaxReceiveBuffer,
 			MaxStreamBuffer:   config.MaxStreamBuffer,
+			DynamicGrant:      config.AutoLimit,
 		},
 		config:         config,
 		parentctx:      parentCtx,
@@ -1002,7 +1004,11 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 				s.logger.Infof("waiting for %s control channel connection", s.config.Mode)
 			}
 			var serveErr error
-			if bufCap := proclimits.SocketBufferCap(); bufCap > 0 {
+			var bufCap int
+			if s.config.AutoLimit {
+				bufCap = proclimits.SocketBufferCap()
+			}
+			if bufCap > 0 {
 				// A container with a memory limit: the buffers of every tunnel socket
 				// are held to a share of it (see network.ListenCapped).
 				s.logger.Infof("tunnel sockets are held to %d KB of kernel buffer each way to fit the memory limit", bufCap>>10)
@@ -1034,7 +1040,11 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 			certs, keys := network.ResolveCertPairs(s.config.TLSCertFile, s.config.TLSKeyFile, s.config.TLSCerts, s.config.TLSKeys)
 			sndBuf, sndForce := s.tunnelLegSendBuf()
 			rcvBuf := s.config.SO_RCVBUF
-			if bufCap := proclimits.SocketBufferCap(); bufCap > 0 {
+			var bufCap int
+			if s.config.AutoLimit {
+				bufCap = proclimits.SocketBufferCap()
+			}
+			if bufCap > 0 {
 				// Held to a share of the container's memory (see network.ListenCapped).
 				if rcvBuf == 0 || rcvBuf > bufCap {
 					rcvBuf = bufCap

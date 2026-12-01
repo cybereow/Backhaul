@@ -122,7 +122,7 @@ func (s *Session) releaseGrants() {
 // grantOpen accounts for a new stream: until its first update the peer assumes
 // initialPeerWindow.
 func (s *Session) grantOpen(st *Stream) {
-	if s.config.Version != 2 {
+	if s.config.Version != 2 || !s.config.DynamicGrant {
 		return
 	}
 	s.grantMu.Lock()
@@ -135,6 +135,9 @@ func (s *Session) grantOpen(st *Stream) {
 
 // grantClose gives a closed stream's grant back.
 func (s *Session) grantClose(st *Stream) {
+	if !s.config.DynamicGrant {
+		return
+	}
 	s.grantMu.Lock()
 	s.addGrant(-st.grant)
 	st.grant = 0

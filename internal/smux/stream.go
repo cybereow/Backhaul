@@ -209,7 +209,7 @@ func (s *Stream) tryReadv2(b []byte) (n int, err error) {
 	s.incr += uint32(n)
 
 	// for initial reading, send window update
-	if s.incr >= s.updateQuantum() || s.numRead == uint32(n) {
+	if s.incr >= s.windowQuantum() || s.numRead == uint32(n) {
 		notifyConsumed = s.numRead
 		s.incr = 0 // reset couting for next window update
 	}
@@ -286,7 +286,7 @@ func (s *Stream) writeTov2(w io.Writer) (n int64, err error) {
 		}
 		s.numRead += uint32(len(buf))
 		s.incr += uint32(len(buf))
-		if s.incr >= s.updateQuantum() || s.numRead == uint32(len(buf)) {
+		if s.incr >= s.windowQuantum() || s.numRead == uint32(len(buf)) {
 			notifyConsumed = s.numRead
 			s.incr = 0
 		}
@@ -369,7 +369,11 @@ func (s *Stream) sendWindowUpdate() error {
 	frame := newFrame(byte(s.sess.config.Version), cmdUPD, s.id)
 	var hdr updHeader
 	binary.LittleEndian.PutUint32(hdr[:], consumed)
-	binary.LittleEndian.PutUint32(hdr[4:], s.sess.grantWindow(s, consumed, s.receiveWindow()))
+	win := s.receiveWindow()
+	if s.sess.config.DynamicGrant {
+		win = s.sess.grantWindow(s, consumed, win)
+	}
+	binary.LittleEndian.PutUint32(hdr[4:], win)
 	frame.data = hdr[:]
 	_, err := s.sess.writeFrameInternal(frame, deadline, CLSCTRL)
 	return err
@@ -708,4 +712,11 @@ var (
 // its window, and the time writers have waited for it since the process started.
 func WindowGauges() (waiting int64, waited time.Duration) {
 	return windowWaiting.Load(), time.Duration(windowWaitNs.Load())
+}
+
+func (s *Stream) windowQuantum() uint32 {
+	if s.sess.config.DynamicGrant {
+		return s.updateQuantum()
+	}
+	return max(s.receiveWindow()/windowUpdateDivisor, 1)
 }

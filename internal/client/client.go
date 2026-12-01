@@ -132,28 +132,33 @@ func (c *Client) Start() {
 		go dnsMuxClient.Start()
 
 	case config.WS, config.WSS:
+		rawProbeInterval := time.Duration(-1)
+		if c.config.Raw {
+			rawProbeInterval = 0
+		}
 		WsConfig := &transport.WsConfig{
-			RemoteAddr:     c.config.RemoteAddr,
-			RemoteAddrs:    c.config.RemoteAddrs,
-			EdgeIPs:        c.config.EdgeIPs,
-			Nodelay:        c.config.Nodelay,
-			KeepAlive:      time.Duration(c.config.Keepalive) * time.Second,
-			RetryInterval:  time.Duration(c.config.RetryInterval) * time.Second,
-			DialTimeOut:    time.Duration(c.config.DialTimeout) * time.Second,
-			ConnPoolSize:   c.config.ConnectionPool,
-			ConnPoolMax:    c.config.ConnectionPoolMax,
-			Token:          c.config.Token,
-			Sniffer:        c.config.Sniffer,
-			WebPort:        c.config.WebPort,
-			SnifferLog:     c.config.SnifferLog,
-			Mode:           c.config.Transport,
-			AggressivePool: c.config.AggressivePool,
-			EdgeIP:         c.config.EdgeIP,
-			Path:           c.config.Path,
-			SO_RCVBUF:      c.config.SO_RCVBUF,
-			SO_SNDBUF:      c.config.SO_SNDBUF,
-			MSS:            c.config.MSS,
-			TLSVerify:      c.config.TLSVerify,
+			RemoteAddr:       c.config.RemoteAddr,
+			RemoteAddrs:      c.config.RemoteAddrs,
+			EdgeIPs:          c.config.EdgeIPs,
+			Nodelay:          c.config.Nodelay,
+			KeepAlive:        time.Duration(c.config.Keepalive) * time.Second,
+			RetryInterval:    time.Duration(c.config.RetryInterval) * time.Second,
+			DialTimeOut:      time.Duration(c.config.DialTimeout) * time.Second,
+			ConnPoolSize:     c.config.ConnectionPool,
+			ConnPoolMax:      c.config.ConnectionPoolMax,
+			RawProbeInterval: rawProbeInterval,
+			Token:            c.config.Token,
+			Sniffer:          c.config.Sniffer,
+			WebPort:          c.config.WebPort,
+			SnifferLog:       c.config.SnifferLog,
+			Mode:             c.config.Transport,
+			AggressivePool:   c.config.AggressivePool,
+			EdgeIP:           c.config.EdgeIP,
+			Path:             c.config.Path,
+			SO_RCVBUF:        c.config.SO_RCVBUF,
+			SO_SNDBUF:        c.config.SO_SNDBUF,
+			MSS:              c.config.MSS,
+			TLSVerify:        c.config.TLSVerify,
 		}
 		if c.config.Transport == config.WSS && !c.config.TLSVerify {
 			c.logger.Warn("SECURITY: wss server certificate verification is OFF (tls_verify=false); the auth token can be harvested by an on-path party via TLS MITM. Set tls_verify=true once the server presents a verifiable certificate.")
@@ -193,6 +198,7 @@ func (c *Client) Start() {
 			WSFraming:            c.config.MuxWSFraming,
 			StealthHandshake:     c.config.MuxStealthHandshake,
 			ResumeWindow:         time.Duration(c.config.ResumeWindow) * time.Second,
+			AutoLimit:            c.config.AutoLimit,
 		}
 		if c.config.Transport == config.WSSMUX && !c.config.TLSVerify {
 			c.logger.Warn("SECURITY: wssmux server certificate verification is OFF (tls_verify=false); the auth token can be harvested by an on-path party via TLS MITM. Set tls_verify=true once the server presents a verifiable certificate.")

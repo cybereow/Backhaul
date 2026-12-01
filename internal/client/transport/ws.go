@@ -67,6 +67,7 @@ type WsTransport struct {
 	// rawFlows holds the raw flows that can be moved, by id, so that a connection
 	// the server hands over for a move finds its flow.
 	rawFlows sync.Map
+	backoff  dialBackoff
 }
 type WsConfig struct {
 	RemoteAddr    string
@@ -217,6 +218,12 @@ func (c *WsTransport) Restart() {
 	atomic.StoreInt32(&c.pendingDials, 0)
 	atomic.StoreInt32(&c.owedConns, 0)
 	atomic.StoreInt64(&c.lastShrink, 0)
+	for i := range c.rawOKAt {
+		c.rawOKAt[i].Store(0)
+	}
+	c.rawFirst = make(chan struct{})
+	c.rawFirstOnce = sync.Once{}
+	c.backoff.reset()
 	c.controlFlow = make(chan struct{}, 100)
 
 	c.Start()
@@ -325,8 +332,14 @@ func (c *WsTransport) poolMaintainer() {
 			// spell the pool could sit empty until traffic forced growth. Only
 			// connections that are owed are refilled (see owedConns), gently, and
 			// never past the configured floor.
-			for i, n := 0, c.refillOwed(); i < n; i++ {
-				g.start(c.tunnelDialer)
+			if now := time.Now(); c.backoff.ready(now) {
+				maxPerTick := poolRefillPerTick
+				if c.backoff.failing() {
+					maxPerTick = 1
+				}
+				for i, n := 0, c.refillOwedLimit(maxPerTick); i < n; i++ {
+					g.start(c.tunnelDialer)
+				}
 			}
 
 		case <-tickerLoad.C:
@@ -339,7 +352,7 @@ func (c *WsTransport) poolMaintainer() {
 			atomic.StoreInt32(&poolConnectionsSum, 0)                                   // Reset
 
 			// Dynamically adjust the pool size based on current connections
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			if loadConnections > 0 && !c.backoff.failing() && (loadConnections+a) > poolConnectionsAvg*b {
 				c.logger.Debugf("increasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize+1, poolConnectionsAvg, loadConnections)
 				newPoolSize++
 
@@ -439,6 +452,8 @@ func (c *WsTransport) channelHandler(conn *network.WebSocketConn) {
 				atomic.AddInt32(&c.loadConnections, 1)
 				if c.swallowChanSignal() {
 					c.logger.Debug("channel signal absorbed by a recent pool shrink")
+				} else if !c.backoff.ready(time.Now()) && atomic.LoadInt32(&c.pendingDials) > 0 {
+					c.owe()
 				} else {
 					c.logger.Debug("channel signal received, initiating tunnel dialer")
 					g.start(c.tunnelDialer)
@@ -567,7 +582,11 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 // arrived first), and keeping it would dial a surplus connection the moment a
 // flow consumes one.
 func (c *WsTransport) refillOwed() int {
-	deficit := poolRefillCount(c.config.ConnPoolSize, int(atomic.LoadInt32(&c.poolConnections)), int(atomic.LoadInt32(&c.pendingDials)), poolRefillPerTick)
+	return c.refillOwedLimit(poolRefillPerTick)
+}
+
+func (c *WsTransport) refillOwedLimit(maxPerTick int) int {
+	deficit := poolRefillCount(c.config.ConnPoolSize, int(atomic.LoadInt32(&c.poolConnections)), int(atomic.LoadInt32(&c.pendingDials)), maxPerTick)
 	owed := int(atomic.LoadInt32(&c.owedConns))
 	if deficit <= 0 {
 		atomic.StoreInt32(&c.owedConns, 0)
@@ -686,9 +705,12 @@ func (c *WsTransport) tunnelDialer() {
 	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 3, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)
-		c.logger.Errorf("tunnel server dialer: %v", err)
 		if ctx.Err() == nil {
-			c.owe() // retried by the refill, a second at a time
+			wait := c.backoff.onFailure(time.Now())
+			c.logger.Errorf("tunnel server dialer: %v (backing off %s)", err, wait.Round(100*time.Millisecond))
+			c.owe() // retried by the refill once backoff expires
+		} else {
+			c.logger.Errorf("tunnel server dialer: %v", err)
 		}
 
 		return
@@ -700,6 +722,7 @@ func (c *WsTransport) tunnelDialer() {
 		atomic.AddInt32(&c.pendingDials, -1)
 		return
 	}
+	c.backoff.onSuccess()
 	defer g.release(tunnelConn)
 
 	// Increment active connections counter. The matching decrement runs exactly
@@ -750,7 +773,7 @@ func (c *WsTransport) tunnelDialer() {
 			case strings.HasPrefix(remoteAddr, handlers.RawFlowResumePrefix):
 				// Not a new flow: this connection is the new carrier of one that is
 				// already running.
-				c.resumeRawFlow(tunnelConn, strings.TrimPrefix(remoteAddr, handlers.RawFlowResumePrefix))
+				c.resumeRawFlow(g, tunnelConn, strings.TrimPrefix(remoteAddr, handlers.RawFlowResumePrefix))
 				return
 			case strings.HasPrefix(remoteAddr, handlers.RawFlowIDPrefix):
 				raw = true

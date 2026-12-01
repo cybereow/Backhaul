@@ -465,7 +465,8 @@ func (s *WsTransport) tunnelListener() {
 			// the origin looks like an ordinary website, otherwise it is
 			// rejected as before.
 			probePrefix := rawProbePath(basePath)
-			isTunnelPath := r.URL.Path == channelPath || strings.HasPrefix(r.URL.Path, tunnelPathPrefix) || strings.HasPrefix(r.URL.Path, probePrefix)
+			isProbePath := s.config.Raw && strings.HasPrefix(r.URL.Path, probePrefix)
+			isTunnelPath := r.URL.Path == channelPath || strings.HasPrefix(r.URL.Path, tunnelPathPrefix) || isProbePath
 			if !authorizedToken(r.Header.Get("Authorization"), expectedAuth) || !isTunnelPath {
 				if fallback != nil {
 					s.logger.Debugf("serving fallback for %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
@@ -540,7 +541,7 @@ func (s *WsTransport) tunnelListener() {
 					s.logger.Info("control channel reattached, pool preserved")
 				}
 
-			} else if strings.HasPrefix(r.URL.Path, probePrefix) {
+			} else if isProbePath {
 				if !g.own(conn) {
 					return
 				}

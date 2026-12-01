@@ -217,6 +217,7 @@ type WsMuxTransport struct {
 	promotableFlowsMu sync.Mutex
 	promotableFlows   map[uint64]*handlers.PumpSwapper
 	gone              goneFlows // under promotableFlowsMu
+	backoff           dialBackoff
 }
 
 // wsEndpoint is a single tunnel entry point: the domain dialed (which also
@@ -391,6 +392,7 @@ type WsMuxConfig struct {
 	TLSVerify            bool // wssmux: verify the server certificate during the TLS handshake
 	StealthHandshake     bool // mux_stealth_handshake: token-derived subprotocol/capability names instead of the project-named ones; the server accepts both
 	WSFraming            bool // mux_ws_framing: standards-framed legs, fail loudly if the server does not confirm backhaul-mux-v1; false = legacy raw
+	AutoLimit            bool // auto_limit: opt-in smux dynamic rate-based stream window granting
 }
 
 func NewWSMuxClient(parentCtx context.Context, config *WsMuxConfig, logger *logrus.Logger) *WsMuxTransport {
@@ -414,6 +416,7 @@ func NewWSMuxClient(parentCtx context.Context, config *WsMuxConfig, logger *logr
 			MaxFrameSize:      config.MaxFrameSize,
 			MaxReceiveBuffer:  config.MaxReceiveBuffer,
 			MaxStreamBuffer:   config.MaxStreamBuffer,
+			DynamicGrant:      config.AutoLimit,
 		},
 		config:          config,
 		parentctx:       parentCtx,
@@ -538,6 +541,7 @@ func (c *WsMuxTransport) Restart() {
 	atomic.StoreInt32(&c.loadConnections, 0)
 	c.controlFlow = make(chan struct{}, 100)
 	atomic.StoreInt64(&c.lastShrink, 0)
+	c.backoff.reset()
 
 	c.closeStripeGroups()
 	c.promotableFlowsMu.Lock()
@@ -704,9 +708,15 @@ func (c *WsMuxTransport) poolMaintainer() {
 			// sessions at poolRefillPerTick/sec and overload the CDN that just
 			// came back. Growth above the floor stays the load path's job (it
 			// dials its own connection when it grows).
-			refill := poolRefillCount(c.config.ConnPoolSize, int(atomic.LoadInt32(&c.poolConnections)), int(atomic.LoadInt32(&c.pendingDials)), poolRefillPerTick)
-			for i := 0; i < refill; i++ {
-				g.start(c.tunnelDialer)
+			if c.backoff.ready(time.Now()) {
+				perTick := poolRefillPerTick
+				if c.backoff.failing() {
+					perTick = 1
+				}
+				refill := poolRefillCount(c.config.ConnPoolSize, int(atomic.LoadInt32(&c.poolConnections)), int(atomic.LoadInt32(&c.pendingDials)), perTick)
+				for i := 0; i < refill; i++ {
+					g.start(c.tunnelDialer)
+				}
 			}
 
 		case <-tickerLoad.C:
@@ -719,7 +729,7 @@ func (c *WsMuxTransport) poolMaintainer() {
 			atomic.StoreInt32(&poolConnectionsSum, 0)                                   // Reset
 
 			// Dynamically adjust the pool size based on current connections
-			if (loadConnections + a) > poolConnectionsAvg*b {
+			if loadConnections > 0 && !c.backoff.failing() && (loadConnections+a) > poolConnectionsAvg*b {
 				c.logger.Debugf("increasing pool size: %d -> %d, avg pool conn: %d, avg load conn: %d", newPoolSize, newPoolSize+1, poolConnectionsAvg, loadConnections)
 				newPoolSize++
 
@@ -819,6 +829,8 @@ func (c *WsMuxTransport) channelHandler(conn *network.WebSocketConn) {
 				atomic.AddInt32(&c.loadConnections, 1)
 				if c.swallowChanSignal() {
 					c.logger.Debug("channel signal absorbed by a recent pool shrink")
+				} else if !c.backoff.ready(time.Now()) && atomic.LoadInt32(&c.pendingDials) > 0 {
+					c.logger.Debug("channel signal skipped during dial backoff")
 				} else {
 					c.logger.Debug("channel signal received, initiating tunnel dialer")
 					g.start(c.tunnelDialer)
@@ -986,6 +998,9 @@ func (c *WsMuxTransport) tunnelDialer() {
 	}
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)
+		if ctx.Err() == nil {
+			c.backoff.onFailure(time.Now())
+		}
 		return
 	}
 
@@ -995,6 +1010,7 @@ func (c *WsMuxTransport) tunnelDialer() {
 		atomic.AddInt32(&c.pendingDials, -1)
 		return
 	}
+	c.backoff.onSuccess()
 
 	// Increment active connections counter, then drop the in-flight mark: the
 	// connection is now a live pool member tracked by poolConnections.

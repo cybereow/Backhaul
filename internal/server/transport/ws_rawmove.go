@@ -28,7 +28,7 @@ const moveRetry = 2 * time.Second
 // resumeLoop moves one raw flow to a fresh connection each time the one it is on
 // gets near the age at which a CDN would cut it (the rotation age, see
 // RotationPlan), so a flow outlives that limit. It runs for the life of the flow.
-func (s *WsTransport) resumeLoop(ctx context.Context, f *handlers.RawFlow) {
+func (s *WsTransport) resumeLoop(ctx context.Context, g *wsGeneration, f *handlers.RawFlow) {
 	for {
 		due := f.CurrentBorn().Add(rotateAge(s.config.MaxConnAge))
 		for {
@@ -43,7 +43,7 @@ func (s *WsTransport) resumeLoop(ctx context.Context, f *handlers.RawFlow) {
 				return
 			case <-time.After(wait):
 			}
-			err := s.moveFlow(ctx, f)
+			err := s.moveFlow(ctx, g, f)
 			if err == nil {
 				s.moves.Add(1)
 				break // scheduled again from the new connection's age
@@ -60,39 +60,39 @@ func (s *WsTransport) resumeLoop(ctx context.Context, f *handlers.RawFlow) {
 
 // moveFlow takes an idle connection from the pool, tells the client that it now
 // carries flow f, and runs the move on it.
-func (s *WsTransport) moveFlow(ctx context.Context, f *handlers.RawFlow) error {
-	tc, err := s.claimRawTunnel(ctx, 3*time.Second)
+func (s *WsTransport) moveFlow(ctx context.Context, g *wsGeneration, f *handlers.RawFlow) error {
+	tc, err := s.claimRawTunnelWithGen(ctx, g, 3*time.Second)
 	if err != nil {
 		return err
 	}
 	if err := tc.conn.WriteMessage(network.TextMessage, []byte(handlers.RawFlowResumePrefix+f.ID())); err != nil {
 		tc.conn.Close()
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 		return err
 	}
 	left, raw := tc.conn.Detach()
 	err = f.Swap(&handlers.RawTunnel{Conn: raw, Left: left, Born: tc.born})
 	if err != nil {
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 		return err
 	}
 	go func() {
 		<-f.Done()
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 	}()
 	return nil
 }
 
-func (s *WsTransport) requeueOrClose(tc TunnelChannel) {
+func (s *WsTransport) requeueOrClose(g *wsGeneration, tc TunnelChannel) {
 	select {
 	case s.tunnelChannel <- tc:
 	default:
 		tc.conn.Close()
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 	}
 }
 
-func (s *WsTransport) tryLockTunnel(ctx context.Context, tc *TunnelChannel, deadline time.Time) bool {
+func (s *WsTransport) tryLockTunnel(ctx context.Context, g *wsGeneration, tc *TunnelChannel, deadline time.Time) bool {
 	if tc.isRetired() {
 		return false
 	}
@@ -104,7 +104,7 @@ func (s *WsTransport) tryLockTunnel(ctx context.Context, tc *TunnelChannel, dead
 		}
 		_ = tc.conn.NetConn().SetDeadline(time.Time{})
 		tc.conn.Close()
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 		return false
 	}
 	_ = tc.conn.NetConn().SetDeadline(time.Time{})
@@ -115,6 +115,10 @@ func (s *WsTransport) tryLockTunnel(ctx context.Context, tc *TunnelChannel, dead
 // preferring the freshest available connection and retiring aged ones so a
 // move/resume never lands on a connection about to be rotated or cut by a CDN.
 func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*TunnelChannel, error) {
+	return s.claimRawTunnelWithGen(ctx, s.gen, wait)
+}
+
+func (s *WsTransport) claimRawTunnelWithGen(ctx context.Context, g *wsGeneration, wait time.Duration) (*TunnelChannel, error) {
 	deadline := time.Now().Add(wait)
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -148,7 +152,7 @@ func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*
 		}
 		if maxAge > 0 && time.Since(tc.born) >= retireCutoff {
 			if s.closeIdleTunnel(&tc) {
-				s.gen.release(tc.conn)
+				g.release(tc.conn)
 			}
 			select {
 			case s.reqNewConnChan <- struct{}{}:
@@ -157,36 +161,36 @@ func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*
 			continue
 		}
 		if !tc.rawOK {
-			s.requeueOrClose(tc)
+			s.requeueOrClose(g, tc)
 			continue
 		}
 		if maxAge <= 0 || time.Since(tc.born) < freshCutoff {
 			if bestFresh == nil || tc.born.After(bestFresh.born) {
 				if bestFresh != nil {
-					s.requeueOrClose(*bestFresh)
+					s.requeueOrClose(g, *bestFresh)
 				}
 				copyTC := tc
 				bestFresh = &copyTC
 			} else {
-				s.requeueOrClose(tc)
+				s.requeueOrClose(g, tc)
 			}
 		} else {
 			if fallback == nil || tc.born.After(fallback.born) {
 				if fallback != nil {
-					s.requeueOrClose(*fallback)
+					s.requeueOrClose(g, *fallback)
 				}
 				copyTC := tc
 				fallback = &copyTC
 			} else {
-				s.requeueOrClose(tc)
+				s.requeueOrClose(g, tc)
 			}
 		}
 	}
 
 	if bestFresh != nil {
-		if s.tryLockTunnel(ctx, bestFresh, deadline) {
+		if s.tryLockTunnel(ctx, g, bestFresh, deadline) {
 			if fallback != nil {
-				s.requeueOrClose(*fallback)
+				s.requeueOrClose(g, *fallback)
 			}
 			return bestFresh, nil
 		}
@@ -196,12 +200,12 @@ func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*
 		select {
 		case <-ctx.Done():
 			if fallback != nil {
-				s.requeueOrClose(*fallback)
+				s.requeueOrClose(g, *fallback)
 			}
 			return nil, ctx.Err()
 		case <-timer.C:
 			if fallback != nil && !fallback.isRetired() {
-				if s.tryLockTunnel(ctx, fallback, time.Now().Add(500*time.Millisecond)) {
+				if s.tryLockTunnel(ctx, g, fallback, time.Now().Add(500*time.Millisecond)) {
 					return fallback, nil
 				}
 			}
@@ -212,7 +216,7 @@ func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*
 			}
 			if maxAge > 0 && time.Since(tc.born) >= retireCutoff {
 				if s.closeIdleTunnel(&tc) {
-					s.gen.release(tc.conn)
+					g.release(tc.conn)
 				}
 				select {
 				case s.reqNewConnChan <- struct{}{}:
@@ -221,14 +225,14 @@ func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*
 				continue
 			}
 			if !tc.rawOK {
-				s.requeueOrClose(tc)
+				s.requeueOrClose(g, tc)
 				time.Sleep(5 * time.Millisecond)
 				continue
 			}
 			if maxAge <= 0 || time.Since(tc.born) < freshCutoff {
-				if s.tryLockTunnel(ctx, &tc, deadline) {
+				if s.tryLockTunnel(ctx, g, &tc, deadline) {
 					if fallback != nil {
-						s.requeueOrClose(*fallback)
+						s.requeueOrClose(g, *fallback)
 					}
 					return &tc, nil
 				}
@@ -236,12 +240,12 @@ func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*
 			}
 			if fallback == nil || tc.born.After(fallback.born) {
 				if fallback != nil {
-					s.requeueOrClose(*fallback)
+					s.requeueOrClose(g, *fallback)
 				}
 				copyTC := tc
 				fallback = &copyTC
 			} else {
-				s.requeueOrClose(tc)
+				s.requeueOrClose(g, tc)
 			}
 		}
 	}

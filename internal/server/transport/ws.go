@@ -1010,7 +1010,7 @@ func (s *WsTransport) handleLoop() {
 								s.logger.Tracef("raw flow %s can be moved (connection born %s ago)", flowID, time.Since(bornAt).Round(time.Millisecond))
 								s.flows.Store(flowID, flow)
 								defer s.flows.Delete(flowID)
-								g.start(func() { s.resumeLoop(ctx, flow) })
+								g.start(func() { s.resumeLoop(ctx, g, flow) })
 							}
 							flow.Run()
 							return

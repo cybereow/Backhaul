@@ -184,18 +184,19 @@ func (s *WsTransport) migrateRawFlow(ctx context.Context, f *rawResumableFlow) e
 	if !f.sw.Swappable() {
 		return f.sw.Unswappable()
 	}
-	tc, err := s.claimRawTunnel(ctx, 3*time.Second)
+	g := f.g
+	tc, err := s.claimRawTunnelWithGen(ctx, g, 3*time.Second)
 	if err != nil {
 		return err
 	}
 	msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachDrained, 0)
 	if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
 		tc.conn.Close()
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 		return err
 	}
 	left, raw := tc.conn.Detach()
-	leg := handlers.NewDetachedRawConn(raw, left, func() { s.gen.release(tc.conn) })
+	leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tc.conn) })
 	_ = leg.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
 	accept, reason, err := utils.ReadAttachVerdict(leg)
 	if err != nil {
@@ -265,7 +266,8 @@ func (s *WsTransport) driveRawResume(ctx context.Context, f *rawResumableFlow) {
 }
 
 func (s *WsTransport) resumeRawOnce(ctx context.Context, f *rawResumableFlow) error {
-	tc, err := s.claimRawTunnel(ctx, 2*time.Second)
+	g := f.g
+	tc, err := s.claimRawTunnelWithGen(ctx, g, 2*time.Second)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errNoTunnel, err)
 	}
@@ -276,11 +278,11 @@ func (s *WsTransport) resumeRawOnce(ctx context.Context, f *rawResumableFlow) er
 	msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachResume, flags)
 	if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
 		tc.conn.Close()
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 		return err
 	}
 	left, raw := tc.conn.Detach()
-	leg := handlers.NewDetachedRawConn(raw, left, func() { s.gen.release(tc.conn) })
+	leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tc.conn) })
 	_ = leg.SetDeadline(time.Now().Add(resumeTryTimeout))
 	accept, reason, err := utils.ReadAttachVerdict(leg)
 	if err != nil {
@@ -308,18 +310,19 @@ func (s *WsTransport) resumeRawOnce(ctx context.Context, f *rawResumableFlow) er
 }
 
 func (s *WsTransport) reopenRawFlow(ctx context.Context, f *rawResumableFlow) error {
-	tc, err := s.claimRawTunnel(ctx, 2*time.Second)
+	g := f.g
+	tc, err := s.claimRawTunnelWithGen(ctx, g, 2*time.Second)
 	if err != nil {
 		return err
 	}
 	msg := fmt.Sprintf("%s%s|%s", handlers.RawFlowReplayPrefix, formatRawFlowID(f.id), f.remoteAddr)
 	if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
 		tc.conn.Close()
-		s.gen.release(tc.conn)
+		g.release(tc.conn)
 		return err
 	}
 	left, raw := tc.conn.Detach()
-	leg := handlers.NewDetachedRawConn(raw, left, func() { s.gen.release(tc.conn) })
+	leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tc.conn) })
 	rctx, cancel := context.WithTimeout(ctx, resumeTryTimeout)
 	defer cancel()
 	err = f.sw.Reopen(rctx, func() (net.Conn, error) {

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/musix/backhaul/internal/utils/handlers"
+	"github.com/musix/backhaul/internal/utils/network"
 	"github.com/stretchr/testify/require"
 )
 
@@ -314,4 +316,196 @@ func TestRawFlowStressManyLongFlowsAcrossAgeLimits(t *testing.T) {
 	require.Less(t, float64(shortFailed.Load()), 0.02*float64(shortRun.Load()+1), "too many short flows failed")
 	require.True(t, waitFor(15*time.Second, func() bool { return runtime.NumGoroutine() < before+120 }),
 		"goroutines left behind: %d now, %d before", runtime.NumGoroutine(), before)
+}
+
+// cutProxy forwards connections like ageProxy, but lets a test abruptly kill
+// active /tunnelr connections mid-flow (both clean FIN and TCP RST) well before
+// MaxConnAge to simulate nginx timeouts/reloads or ISP drops.
+type cutProxy struct {
+	ln     net.Listener
+	target string
+	cuts   atomic.Int64
+	mu     sync.Mutex
+	conns  []func(rst bool)
+}
+
+func newCutProxy(t *testing.T, target string) *cutProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	p := &cutProxy{ln: ln, target: target}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go p.handle(c)
+		}
+	}()
+	return p
+}
+
+func (p *cutProxy) Addr() string { return p.ln.Addr().String() }
+
+func (p *cutProxy) killActive(rst bool) int {
+	p.mu.Lock()
+	list := p.conns
+	p.conns = nil
+	p.mu.Unlock()
+	for _, kill := range list {
+		kill(rst)
+	}
+	return len(list)
+}
+
+func (p *cutProxy) handle(client net.Conn) {
+	server, err := net.Dial("tcp", p.target)
+	if err != nil {
+		client.Close()
+		return
+	}
+	cr := bufio.NewReader(client)
+	head, err := readUpgradeHead(cr)
+	if err != nil {
+		client.Close()
+		server.Close()
+		return
+	}
+	if _, err := server.Write(head); err != nil {
+		client.Close()
+		server.Close()
+		return
+	}
+	if strings.Contains(string(head), handlers.RawTunnelSuffix) {
+		var once sync.Once
+		kill := func(rst bool) {
+			once.Do(func() {
+				p.cuts.Add(1)
+				if rst {
+					if tc, ok := client.(*net.TCPConn); ok {
+						_ = tc.SetLinger(0)
+					}
+					if tc, ok := server.(*net.TCPConn); ok {
+						_ = tc.SetLinger(0)
+					}
+				}
+				client.Close()
+				server.Close()
+			})
+		}
+		p.mu.Lock()
+		p.conns = append(p.conns, kill)
+		p.mu.Unlock()
+	}
+	half := func(dst, src net.Conn, from io.Reader) {
+		io.Copy(dst, from)
+		if tc, ok := dst.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		} else {
+			dst.Close()
+		}
+	}
+	back := make(chan struct{})
+	go func() { half(client, server, server); close(back) }()
+	half(server, client, cr)
+	<-back
+	client.Close()
+	server.Close()
+}
+
+// An unexpected mid-flow FIN or RST (well before MaxConnAge) must be survived
+// seamlessly in raw mode via RAW3 replay resume without dropping the flow.
+func TestRawFlowSurvivesUnexpectedMidFlowCut(t *testing.T) {
+	d := newLongFlowDest(256<<10, 64<<10) // ~4s paced bidirectional flow
+	var proxy *cutProxy
+	addr, srv, _ := startWsE2EOpts(t, d.handle, e2eOpts{
+		raw:    true,
+		maxAge: 30 * time.Second,
+		pool:   6,
+		via: func(target string) string {
+			proxy = newCutProxy(t, target)
+			return proxy.Addr()
+		},
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runLongFlow(addr, 5, d)
+	}()
+
+	time.Sleep(700 * time.Millisecond)
+	proxy.killActive(false) // clean FIN (e.g. nginx timeout / ingress reload)
+	time.Sleep(900 * time.Millisecond)
+	proxy.killActive(true) // hard TCP RST
+
+	require.NoError(t, <-errCh)
+	d.wg.Wait()
+	require.NoError(t, d.checkUpload(5))
+	require.GreaterOrEqual(t, proxy.cuts.Load(), int64(2))
+	require.GreaterOrEqual(t, srv.moves.Load(), int64(2))
+}
+
+func TestClaimRawTunnelPrefersFreshAndRetiresAged(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	s.config.MaxConnAge = 10 * time.Second
+	s.tunnelChannel = make(chan TunnelChannel, 8)
+	s.reqNewConnChan = make(chan struct{}, 8)
+
+	_, agedSrv := makeWsConnPair(t)
+	agedTC := TunnelChannel{
+		conn:    agedSrv,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   true,
+		born:    time.Now().Add(-7 * time.Second), // >= 60% -> should be retired
+	}
+	_, midSrv := makeWsConnPair(t)
+	midTC := TunnelChannel{
+		conn:    midSrv,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   true,
+		born:    time.Now().Add(-5500 * time.Millisecond), // 55% -> fallback only
+	}
+	s.tunnelChannel <- agedTC
+	s.tunnelChannel <- midTC
+
+	type res struct {
+		tc  *TunnelChannel
+		err error
+	}
+	out := make(chan res, 1)
+	go func() {
+		tc, err := s.claimRawTunnel(s.ctx, 2*time.Second)
+		out <- res{tc, err}
+	}()
+
+	select {
+	case <-s.reqNewConnChan:
+	case <-time.After(time.Second):
+		t.Fatal("claimRawTunnel did not request a replacement connection")
+	}
+
+	_, freshSrv := makeWsConnPair(t)
+	freshBorn := time.Now()
+	freshTC := TunnelChannel{
+		conn:    freshSrv,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   true,
+		born:    freshBorn,
+	}
+	s.tunnelChannel <- freshTC
+
+	got := <-out
+	require.NoError(t, got.err)
+	require.Equal(t, freshSrv, got.tc.conn)
+	require.True(t, agedTC.retired.Load(), "aged connection (>= 60%% MaxConnAge) should be retired")
+	_ = network.EnableQuickAck
 }

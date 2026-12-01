@@ -217,6 +217,10 @@ func (p *PumpSwapper) release(old net.Conn) {
 			linger.Stop()
 		}
 	}
+	if gr, ok := old.(interface{ GracefulRelease(<-chan struct{}) }); ok {
+		gr.GracefulRelease(p.abortCh)
+		return
+	}
 	old.Close()
 }
 

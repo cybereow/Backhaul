@@ -175,7 +175,7 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 }
 
 // rawCaps is what this client reports to the server with its probe.
-func (c *WsTransport) rawCaps() byte { return handlers.CapRawResume }
+func (c *WsTransport) rawCaps() byte { return handlers.CapRawResume | handlers.CapRawReplay }
 
 // resumeRawFlow runs the client's side of a move: the server has handed this
 // connection to the flow it names.

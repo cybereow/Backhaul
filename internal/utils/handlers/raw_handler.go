@@ -42,6 +42,16 @@ const (
 const (
 	// CapRawResume: the client can move a raw flow to another connection.
 	CapRawResume = 1 << 0
+	// CapRawReplay: the client supports enveloped raw flows (RAW3) with
+	// make-before-break moves and unannounced-drop replay resume.
+	CapRawReplay = 1 << 1
+)
+
+// Wire prefixes for enveloped resumable raw flows (RAW3).
+const (
+	RawFlowReplayPrefix       = "RAW3|"  // "RAW3|<16hexFlowID>|<remoteAddr>" (HalfCloseConn + PumpSwapper + Replay)
+	RawFlowNoReplayPrefix     = "RAW3N|" // "RAW3N|<16hexFlowID>|<remoteAddr>" (HalfCloseConn + PumpSwapper, drained moves only)
+	RawFlowReplayAttachPrefix = "RAW3A|" // "RAW3A|<16hexFlowID>|<mode>|<flags>"
 )
 
 // PrefixedConn is a plain socket with some bytes already read off it that its

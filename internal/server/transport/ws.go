@@ -89,8 +89,11 @@ type WsConfig struct {
 	Fallback      string        // decoy backend for non-tunnel requests (host:port), optional
 	TLSEngine     string        // "go" (default) or "openssl" for wss TLS termination
 	MaxConnAge    time.Duration // idle pool connections are replaced at this age (0 = never); see RotationPlan
+	ResumeWindow  time.Duration // how long a resumable raw flow waits for a fresh tunnel after an unannounced drop (0 = default 30s, <0 = off)
 	Raw           bool          // use raw flows (see handlers.RawFlowPrefix) while the path is verified to carry them; framed otherwise
 	RawProbeTTL   time.Duration // how long a successful probe is trusted (0 = default)
+	SO_RCVBUF     int
+	SO_SNDBUF     int
 }
 
 func NewWSServer(parentCtx context.Context, config *WsConfig, logger *logrus.Logger) *WsTransport {
@@ -493,6 +496,7 @@ func (s *WsTransport) tunnelListener() {
 				s.logger.Errorf("failed to upgrade connection from %s: %v", r.RemoteAddr, err)
 				return
 			}
+			network.TuneUserConn(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
 
 			if r.URL.Path == channelPath {
@@ -749,13 +753,11 @@ func (s *WsTransport) acceptLocalConn(g *wsGeneration, listener net.Listener, re
 				continue
 			}
 
-			// trying to enable tcpnodelay
-			if !s.config.Nodelay {
-				if err := tcpConn.SetNoDelay(s.config.Nodelay); err != nil {
-					s.logger.Warnf("failed to set TCP_NODELAY for %s: %v", tcpConn.RemoteAddr().String(), err)
-				} else {
-					s.logger.Tracef("TCP_NODELAY disabled for %s", tcpConn.RemoteAddr().String())
-				}
+			// Apply TCP_NODELAY unconditionally
+			if err := tcpConn.SetNoDelay(s.config.Nodelay); err != nil {
+				s.logger.Warnf("failed to set TCP_NODELAY for %s: %v", tcpConn.RemoteAddr().String(), err)
+			} else {
+				s.logger.Tracef("TCP_NODELAY=%v for %s", s.config.Nodelay, tcpConn.RemoteAddr().String())
 			}
 
 			// Set keep-alive settings
@@ -918,21 +920,34 @@ func (s *WsTransport) handleLoop() {
 					useRaw, caps := s.rawMode()
 					rawModeOn := useRaw
 					useRaw = useRaw && tunnelConnection.rawOK
-					// A raw flow can be moved to another connection before a CDN's
-					// age limit cuts it, when rotation is on and the client can.
+					wantResume := s.config.MaxConnAge > 0 || s.config.ResumeWindow > 0
+
+					var raw3ID uint64
+					var raw3Grant *handlers.ReplayGrant
 					flowID := ""
-					if useRaw && s.config.MaxConnAge > 0 && caps&handlers.CapRawResume != 0 {
+					if useRaw && wantResume && caps&handlers.CapRawReplay != 0 {
+						raw3ID = newFlowID()
+						if s.config.ResumeWindow >= 0 {
+							raw3Grant = handlers.DefaultReplayBudget.Open(false)
+						}
+						if raw3Grant != nil {
+							open = handlers.RawFlowReplayPrefix + formatRawFlowID(raw3ID) + "|" + open
+						} else {
+							open = handlers.RawFlowNoReplayPrefix + formatRawFlowID(raw3ID) + "|" + open
+						}
+					} else if useRaw && s.config.MaxConnAge > 0 && caps&handlers.CapRawResume != 0 {
+						// Legacy RAW2: drained moves only.
 						flowID = newRawFlowID()
-					}
-					if flowID != "" {
 						open = handlers.RawFlowIDPrefix + flowID + "|" + open
 					} else if useRaw {
 						open = handlers.RawFlowPrefix + open
 					}
 					if err := tunnelConnection.conn.WriteMessage(network.TextMessage, []byte(open)); err != nil {
+						raw3Grant.Release()
 						s.logger.Debugf("%v", err)                               // failed to send port number
 						tunnelConnection.conn.NetConn().SetDeadline(time.Time{}) //nolint:errcheck
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						// If the write failed due to a deadline (budget exhausted)
 						// or cancellation, treat it as terminal for this socket.
 						if ctx.Err() != nil {
@@ -970,9 +985,14 @@ func (s *WsTransport) handleLoop() {
 					setupTimer.Stop()
 					// Handle data exchange between connections
 					tunnelConn, userConn, bornAt := tunnelConnection.conn, localConn.conn, tunnelConnection.born
+					remoteTarget := localConn.remoteAddr
 					atomic.AddInt32(&s.activeFlows, 1)
 					if !g.start(func() {
 						defer atomic.AddInt32(&s.activeFlows, -1)
+						if raw3ID != 0 {
+							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant)
+							return
+						}
 						defer g.release(tunnelConn)
 						if useRaw {
 							left, raw := tunnelConn.Detach()
@@ -998,8 +1018,10 @@ func (s *WsTransport) handleLoop() {
 						handlers.WSConnectionHandler(ctx, s.config.ProxyProtocol, tunnelConn, userConn, s.logger, s.usageMonitor, userConn.LocalAddr().(*net.TCPAddr).Port, s.config.Sniffer)
 					}) {
 						// Stopped: nobody will serve this flow.
+						raw3Grant.Release()
 						atomic.AddInt32(&s.activeFlows, -1)
 						tunnelConn.Close()
+						g.release(tunnelConn)
 						userConn.Close()
 					}
 					break loop

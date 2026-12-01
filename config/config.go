@@ -54,14 +54,14 @@ type ServerConfig struct {
 	ProxyProtocol        bool          `toml:"proxy_protocol"`
 	MuxWSFraming         bool          `toml:"mux_ws_framing"` // wsmux/wssmux: carry every mux leg as standards-framed RFC 6455 binary messages, negotiated with the backhaul-mux-v1 subprotocol. Enabled by default (a server rejects peers that do not offer it); set false on BOTH ends for the legacy raw mode. Ignored by other transports.
 	MuxHalfClose         bool          `toml:"mux_half_close"` // wsmux/wssmux (mux_version >= 2): plain flows carry a request-EOF-then-reply-safe (directional EOF) envelope. STRICT: upgrades from clients that do not offer the halfclose-v1 capability are rejected. Default false. Promotable flows (promote_bytes) keep legacy full-close semantics. Ignored by other transports.
-	Raw                  bool          `toml:"raw"`            // ws/wss server: after the flow-open message the tunnel connection carries plain bytes, not WebSocket frames, so the server can splice(2) it to the user socket. Both server and client must set raw = true. No resume. Default false. Ignored by other transports.
+	Raw                  bool          `toml:"raw"`            // ws/wss server: after the flow-open message the tunnel connection carries plain bytes (or RAW3 enveloped raw bytes when cdn_max_age / resume_window is enabled), not WebSocket frames. Both server and client must set raw = true. Default false. Ignored by other transports.
 	Path                 string        `toml:"path"`
 	Fallback             string        `toml:"fallback"`
 	TLSEngine            string        `toml:"tls_engine"`
 	DNSDomain            string        `toml:"dns_domain"`    // dnsmux: tunnel domain this server is authoritative for (NS delegated to this host)
 	DNSKey               string        `toml:"dns_key"`       // dnsmux: shared secret for the per-query MAC; falls back to token
 	DNSListen            string        `toml:"dns_listen"`    // dnsmux: UDP+TCP listen address of the authoritative responder (default 0.0.0.0:53)
-	ResumeWindow         int           `toml:"resume_window"` // seconds. wsmux/wssmux with cdn_max_age: how long a flow whose pool connection was cut WITHOUT warning waits to be resumed on another connection before it is dropped. Flows keep their unacknowledged data for this: a ring growing from 256 KiB to 16 MiB for flows that need it, within a 256 MiB process-wide budget. 0 (default) = 30 s; -1 = off (flows only survive the planned moves of cdn_max_age). Needs mux_version >= 2.
+	ResumeWindow         int           `toml:"resume_window"` // seconds. wsmux/wssmux (with cdn_max_age) and ws/wss raw = true: how long a flow whose pool connection was cut WITHOUT warning waits to be resumed on another connection before it is dropped. Flows keep their unacknowledged data for this: a ring growing from 256 KiB to 16 MiB for flows that need it, within a 256 MiB process-wide budget. 0 (default) = 30 s; -1 = off (flows only survive the planned moves of cdn_max_age).
 	CDNMaxAge            int           `toml:"cdn_max_age"`   // seconds. The shortest max connection age among the CDNs/LBs in front of the server (e.g. 300). Pool connections are rotated make-before-break ahead of it, and retired ones drained, both derived from this one number (see transport.RotationPlan). 0 (default) disables rotation. Replaces max_conn_age/max_drain.
 	AutoLimit            bool          `toml:"auto_limit"`    // Opt-in container resource clamping: auto-scales GOMAXPROCS/GOMEMLIMIT from cgroup limits, caps tunnel socket buffers, scales replay/grant budgets, and enables smux dynamic rate-based stream window granting. Default false.
 }
@@ -80,7 +80,7 @@ type ClientConfig struct {
 	Keepalive            int           `toml:"keepalive_period"`
 	LogLevel             string        `toml:"log_level"`
 	PPROF                bool          `toml:"pprof"`
-	ResumeWindow         int           `toml:"resume_window"` // seconds. wsmux/wssmux: how long a flow waits to be resumed after its connection was cut without warning. 0 (default) = 30 s. Only used for flows the server opened with resume support (see server.resume_window).
+	ResumeWindow         int           `toml:"resume_window"` // seconds. wsmux/wssmux and ws/wss raw = true: how long a flow waits to be resumed after its connection was cut without warning. 0 (default) = 30 s. Only used for flows the server opened with resume support (see server.resume_window).
 	MuxSession           int           `toml:"mux_session"`
 	MuxVersion           int           `toml:"mux_version"`
 	MaxFrameSize         int           `toml:"mux_framesize"`

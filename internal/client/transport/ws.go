@@ -66,8 +66,11 @@ type WsTransport struct {
 	rawFirstOnce sync.Once
 	// rawFlows holds the raw flows that can be moved, by id, so that a connection
 	// the server hands over for a move finds its flow.
-	rawFlows sync.Map
-	backoff  dialBackoff
+	rawFlows    sync.Map
+	rawSwapMu   sync.Mutex
+	rawSwappers map[uint64]*handlers.PumpSwapper
+	rawGone     goneFlows
+	backoff     dialBackoff
 }
 type WsConfig struct {
 	RemoteAddr    string
@@ -86,6 +89,7 @@ type WsConfig struct {
 	// RawProbeInterval is how often the client shows the server that raw flows
 	// get through the path (0 = every minute, negative = never). See rawProbeLoop.
 	RawProbeInterval time.Duration
+	ResumeWindow     time.Duration
 	WebPort          int
 	Mode             config.TransportType
 	AggressivePool   bool
@@ -225,6 +229,10 @@ func (c *WsTransport) Restart() {
 	c.rawFirstOnce = sync.Once{}
 	c.backoff.reset()
 	c.controlFlow = make(chan struct{}, 100)
+	c.rawSwapMu.Lock()
+	c.rawSwappers = nil
+	c.rawGone = goneFlows{}
+	c.rawSwapMu.Unlock()
 
 	c.Start()
 }
@@ -770,6 +778,47 @@ func (c *WsTransport) tunnelDialer() {
 			raw := false
 			flowID := ""
 			switch {
+			case strings.HasPrefix(remoteAddr, handlers.RawFlowReplayAttachPrefix):
+				id, mode, flags, ok := parseRawAttach(strings.TrimPrefix(remoteAddr, handlers.RawFlowReplayAttachPrefix))
+				if !ok {
+					c.logger.Infof("malformed raw attach message %q", remoteAddrBytes)
+					tunnelConn.Close()
+					return
+				}
+				c.handleRawAttach(g, tunnelConn, id, mode, flags)
+				return
+			case strings.HasPrefix(remoteAddr, handlers.RawFlowReplayPrefix):
+				idStr, targetAddr, ok := strings.Cut(strings.TrimPrefix(remoteAddr, handlers.RawFlowReplayPrefix), "|")
+				id, idOK := parseRawFlowID(idStr)
+				if !ok || !idOK {
+					c.logger.Infof("malformed raw replay open message %q", remoteAddrBytes)
+					tunnelConn.Close()
+					return
+				}
+				port, resolvedAddr, err := network.ResolveRemoteAddr(targetAddr)
+				if err != nil {
+					c.logger.Infof("failed to resolve remote port: %v", err)
+					tunnelConn.Close()
+					return
+				}
+				c.localDialerRawResumable(g, tunnelConn, resolvedAddr, port, id, true)
+				return
+			case strings.HasPrefix(remoteAddr, handlers.RawFlowNoReplayPrefix):
+				idStr, targetAddr, ok := strings.Cut(strings.TrimPrefix(remoteAddr, handlers.RawFlowNoReplayPrefix), "|")
+				id, idOK := parseRawFlowID(idStr)
+				if !ok || !idOK {
+					c.logger.Infof("malformed raw resumable open message %q", remoteAddrBytes)
+					tunnelConn.Close()
+					return
+				}
+				port, resolvedAddr, err := network.ResolveRemoteAddr(targetAddr)
+				if err != nil {
+					c.logger.Infof("failed to resolve remote port: %v", err)
+					tunnelConn.Close()
+					return
+				}
+				c.localDialerRawResumable(g, tunnelConn, resolvedAddr, port, id, false)
+				return
 			case strings.HasPrefix(remoteAddr, handlers.RawFlowResumePrefix):
 				// Not a new flow: this connection is the new carrier of one that is
 				// already running.
@@ -803,23 +852,24 @@ func (c *WsTransport) tunnelDialer() {
 	}
 }
 
+func localBufSizes(remoteAddr string, raw bool) (recvBuf, sendBuf int) {
+	isLoopback := strings.HasPrefix(remoteAddr, "127.0.0.1:") ||
+		strings.HasPrefix(remoteAddr, "localhost:") ||
+		strings.HasPrefix(remoteAddr, "[::1]:")
+	if !isLoopback {
+		return 0, 0
+	}
+	if !raw {
+		return 32 * 1024, 32 * 1024
+	}
+	// 128 KB (2x Linux 64 KB loopback MTU) avoids persist-timer stalls under
+	// splice while preventing 256 MB rmem_max/wmem_max bufferbloat.
+	return 128 * 1024, 128 * 1024
+}
+
 func (c *WsTransport) localDialer(tunnelCon *network.WebSocketConn, remoteAddr string, port int, raw bool, flowID string) {
 	ctx := c.ctx // this worker's generation, read once
-	var sendBuf, recvBuf int
-
-	// A raw flow is spliced by the kernel, and a 32KB socket buffer is smaller
-	// than a loopback segment: the receiver's window then closes and reopens only
-	// through persist-timer probes, seconds apart (seen as a transfer whose last
-	// bytes and EOF arrive late). Left at the default the kernel sizes it itself.
-	if strings.Contains(remoteAddr, "127.0.0.1") && !raw {
-		// Use 32 KB for localhost
-		sendBuf = 32 * 1024
-		recvBuf = 32 * 1024
-	} else {
-		// Use your custom buffer sizes
-		sendBuf = 0
-		recvBuf = 0
-	}
+	recvBuf, sendBuf := localBufSizes(remoteAddr, raw)
 
 	localConnection, err := network.TcpDialer(ctx, remoteAddr, "", c.config.DialTimeOut, c.config.KeepAlive, true, 1, recvBuf, sendBuf, 0)
 	if err != nil {

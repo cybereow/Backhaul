@@ -147,6 +147,7 @@ func (c *Client) Start() {
 			ConnPoolSize:     c.config.ConnectionPool,
 			ConnPoolMax:      c.config.ConnectionPoolMax,
 			RawProbeInterval: rawProbeInterval,
+			ResumeWindow:     time.Duration(c.config.ResumeWindow) * time.Second,
 			Token:            c.config.Token,
 			Sniffer:          c.config.Sniffer,
 			WebPort:          c.config.WebPort,

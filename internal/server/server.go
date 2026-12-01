@@ -121,6 +121,7 @@ func (s *Server) Start() {
 		wsMaxConnAge, _ := transport.RotationPlan(time.Duration(s.config.CDNMaxAge) * time.Second)
 		wsConfig := &transport.WsConfig{
 			MaxConnAge:    wsMaxConnAge,
+			ResumeWindow:  time.Duration(s.config.ResumeWindow) * time.Second,
 			BindAddr:      s.config.BindAddr,
 			Nodelay:       s.config.Nodelay,
 			KeepAlive:     time.Duration(s.config.Keepalive) * time.Second,
@@ -141,6 +142,8 @@ func (s *Server) Start() {
 			TLSEngine:     s.config.TLSEngine,
 			ProxyProtocol: s.config.ProxyProtocol,
 			Raw:           s.config.Raw,
+			SO_RCVBUF:     s.config.SO_RCVBUF,
+			SO_SNDBUF:     s.config.SO_SNDBUF,
 		}
 
 		wsServer := transport.NewWSServer(s.ctx, wsConfig, s.logger)

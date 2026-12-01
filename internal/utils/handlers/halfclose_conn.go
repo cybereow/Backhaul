@@ -549,6 +549,20 @@ func (c *halfCloseConn) Drop() {
 	_ = c.closeStream()
 }
 
+// GracefulRelease closes a cleanly swapped-off tunnel without sending ABORT.
+// When the underlying connection supports GracefulRelease (DetachedRawConn), it
+// half-closes and drains it so the kernel does not emit a TCP RST.
+func (c *halfCloseConn) GracefulRelease(abortCh <-chan struct{}) {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	if gr, ok := c.Conn.(interface{ GracefulRelease(<-chan struct{}) }); ok {
+		c.closeOnce.Do(func() { gr.GracefulRelease(abortCh) })
+		return
+	}
+	_ = c.closeStream()
+}
+
 // AbortWrite is the loud teardown transferData uses after a mid-copy error.
 func (c *halfCloseConn) AbortWrite() {
 	_ = c.Close()

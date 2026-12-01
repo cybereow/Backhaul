@@ -67,61 +67,182 @@ func (s *WsTransport) moveFlow(ctx context.Context, f *handlers.RawFlow) error {
 	}
 	if err := tc.conn.WriteMessage(network.TextMessage, []byte(handlers.RawFlowResumePrefix+f.ID())); err != nil {
 		tc.conn.Close()
+		s.gen.release(tc.conn)
 		return err
 	}
 	left, raw := tc.conn.Detach()
-	return f.Swap(&handlers.RawTunnel{Conn: raw, Left: left, Born: tc.born})
+	err = f.Swap(&handlers.RawTunnel{Conn: raw, Left: left, Born: tc.born})
+	if err != nil {
+		s.gen.release(tc.conn)
+		return err
+	}
+	go func() {
+		<-f.Done()
+		s.gen.release(tc.conn)
+	}()
+	return nil
 }
 
-// claimRawTunnel takes an idle pool connection that can carry raw flows, the way
-// a new flow does (the hand-over lock, never released), and asks the client for a
-// replacement, since one has left the pool.
+func (s *WsTransport) requeueOrClose(tc TunnelChannel) {
+	select {
+	case s.tunnelChannel <- tc:
+	default:
+		tc.conn.Close()
+		s.gen.release(tc.conn)
+	}
+}
+
+func (s *WsTransport) tryLockTunnel(ctx context.Context, tc *TunnelChannel, deadline time.Time) bool {
+	if tc.isRetired() {
+		return false
+	}
+	close(tc.ping)
+	_ = tc.conn.NetConn().SetDeadline(deadline)
+	if !tc.acquire(ctx, deadline) {
+		if tc.isRetired() {
+			return false
+		}
+		_ = tc.conn.NetConn().SetDeadline(time.Time{})
+		tc.conn.Close()
+		s.gen.release(tc.conn)
+		return false
+	}
+	_ = tc.conn.NetConn().SetDeadline(time.Time{})
+	return true
+}
+
+// claimRawTunnel takes an idle pool connection that can carry raw flows,
+// preferring the freshest available connection and retiring aged ones so a
+// move/resume never lands on a connection about to be rotated or cut by a CDN.
 func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*TunnelChannel, error) {
 	deadline := time.Now().Add(wait)
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	// Entries that are no use to a move are put back; look at each only once.
-	skipped := 0
-	// The client is asked for a replacement up front: the pool may be empty.
+
+	// Ask the client for a replacement up front: the pool may be empty or aged.
 	select {
 	case s.reqNewConnChan <- struct{}{}:
 	default:
 	}
+
+	maxAge := s.config.MaxConnAge
+	retireCutoff := maxAge * 3 / 5
+	freshCutoff := maxAge / 2
+
+	var bestFresh *TunnelChannel
+	var fallback *TunnelChannel
+
+	// Drain a snapshot of currently queued connections to pick the youngest
+	// fresh raw-capable connection and retire any already-aged ones.
+	n := len(s.tunnelChannel)
+	for i := 0; i < n; i++ {
+		var tc TunnelChannel
+		select {
+		case tc = <-s.tunnelChannel:
+		default:
+			i = n
+			continue
+		}
+		if tc.isRetired() {
+			continue
+		}
+		if maxAge > 0 && time.Since(tc.born) >= retireCutoff {
+			if s.closeIdleTunnel(&tc) {
+				s.gen.release(tc.conn)
+			}
+			select {
+			case s.reqNewConnChan <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		if !tc.rawOK {
+			s.requeueOrClose(tc)
+			continue
+		}
+		if maxAge <= 0 || time.Since(tc.born) < freshCutoff {
+			if bestFresh == nil || tc.born.After(bestFresh.born) {
+				if bestFresh != nil {
+					s.requeueOrClose(*bestFresh)
+				}
+				copyTC := tc
+				bestFresh = &copyTC
+			} else {
+				s.requeueOrClose(tc)
+			}
+		} else {
+			if fallback == nil || tc.born.After(fallback.born) {
+				if fallback != nil {
+					s.requeueOrClose(*fallback)
+				}
+				copyTC := tc
+				fallback = &copyTC
+			} else {
+				s.requeueOrClose(tc)
+			}
+		}
+	}
+
+	if bestFresh != nil {
+		if s.tryLockTunnel(ctx, bestFresh, deadline) {
+			if fallback != nil {
+				s.requeueOrClose(*fallback)
+			}
+			return bestFresh, nil
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
+			if fallback != nil {
+				s.requeueOrClose(*fallback)
+			}
 			return nil, ctx.Err()
 		case <-timer.C:
+			if fallback != nil && !fallback.isRetired() {
+				if s.tryLockTunnel(ctx, fallback, time.Now().Add(500*time.Millisecond)) {
+					return fallback, nil
+				}
+			}
 			return nil, errNoTunnel
 		case tc := <-s.tunnelChannel:
 			if tc.isRetired() {
 				continue
 			}
-			if !tc.rawOK {
+			if maxAge > 0 && time.Since(tc.born) >= retireCutoff {
+				if s.closeIdleTunnel(&tc) {
+					s.gen.release(tc.conn)
+				}
 				select {
-				case s.tunnelChannel <- tc:
+				case s.reqNewConnChan <- struct{}{}:
 				default:
-					tc.conn.Close()
 				}
-				skipped++
-				if skipped > cap(s.tunnelChannel) {
-					return nil, errNoTunnel
-				}
+				continue
+			}
+			if !tc.rawOK {
+				s.requeueOrClose(tc)
 				time.Sleep(5 * time.Millisecond)
 				continue
 			}
-			close(tc.ping)
-			_ = tc.conn.NetConn().SetDeadline(deadline)
-			if !tc.acquire(ctx, deadline) {
-				if tc.isRetired() {
-					continue
+			if maxAge <= 0 || time.Since(tc.born) < freshCutoff {
+				if s.tryLockTunnel(ctx, &tc, deadline) {
+					if fallback != nil {
+						s.requeueOrClose(*fallback)
+					}
+					return &tc, nil
 				}
-				_ = tc.conn.NetConn().SetDeadline(time.Time{})
-				tc.conn.Close()
 				continue
 			}
-			_ = tc.conn.NetConn().SetDeadline(time.Time{})
-			return &tc, nil
+			if fallback == nil || tc.born.After(fallback.born) {
+				if fallback != nil {
+					s.requeueOrClose(*fallback)
+				}
+				copyTC := tc
+				fallback = &copyTC
+			} else {
+				s.requeueOrClose(tc)
+			}
 		}
 	}
 }

@@ -35,8 +35,80 @@ func TestDialBackoffProgressionAndReset(t *testing.T) {
 		now = now.Add(d)
 	}
 
-	b.onSuccess()
+	b.reset()
 	if b.failing() || !b.ready(now) {
-		t.Fatal("onSuccess must clear failures and cooldown immediately")
+		t.Fatal("reset must clear failures and cooldown immediately")
+	}
+}
+
+func TestDialBackoffSingleProbeAndAIMDDecay(t *testing.T) {
+	var b dialBackoff
+	now := time.Unix(1_700_000_000, 0)
+
+	// Build 8 consecutive failures.
+	var lastD time.Duration
+	for i := 0; i < 8; i++ {
+		lastD = b.onFailure(now)
+		now = now.Add(lastD)
+	}
+	// A sibling dial succeeding BEFORE nextAt must NOT wipe out the active cooldown.
+	beforeExpiry := now.Add(-time.Second)
+	b.onSuccessAt(beforeExpiry)
+	if !b.failing() || b.failures.Load() != 8 {
+		t.Fatalf("expected failures=8 preserved before cooldown expiry, got %d", b.failures.Load())
+	}
+	if _, ok := b.tryAcquire(beforeExpiry); ok {
+		t.Fatal("tryAcquire must fail before cooldown expires")
+	}
+
+	// Once cooldown expires, only ONE probe dial is allowed in flight.
+	isProbe, ok := b.tryAcquire(now)
+	if !ok || !isProbe {
+		t.Fatalf("expected first tryAcquire after cooldown to succeed as probe (ok=%v, isProbe=%v)", ok, isProbe)
+	}
+	if b.ready(now) {
+		t.Fatal("ready must be false while probe is in flight")
+	}
+	if _, ok2 := b.tryAcquire(now); ok2 {
+		t.Fatal("second concurrent tryAcquire must be rejected while probe is in flight")
+	}
+
+	// Probe succeeds: AIMD halves failures (8 -> 4 -> 2 -> 1 -> 0) with 1s spacing.
+	b.onSuccessAt(now)
+	if b.failures.Load() != 4 {
+		t.Fatalf("expected failures=4 after first probe success, got %d", b.failures.Load())
+	}
+	if b.ready(now.Add(500 * time.Millisecond)) {
+		t.Fatal("expected 1s step-down spacing after AIMD decay")
+	}
+
+	now = now.Add(time.Second)
+	isProbe, ok = b.tryAcquire(now)
+	if !ok || !isProbe {
+		t.Fatal("expected second probe to acquire after 1s spacing")
+	}
+	b.onSuccessAt(now)
+	if b.failures.Load() != 2 {
+		t.Fatalf("expected failures=2, got %d", b.failures.Load())
+	}
+
+	now = now.Add(time.Second)
+	isProbe, ok = b.tryAcquire(now)
+	if !ok || !isProbe {
+		t.Fatal("expected third probe to acquire after 1s spacing")
+	}
+	b.onSuccessAt(now)
+	if b.failures.Load() != 1 {
+		t.Fatalf("expected failures=1, got %d", b.failures.Load())
+	}
+
+	now = now.Add(time.Second)
+	isProbe, ok = b.tryAcquire(now)
+	if !ok || !isProbe {
+		t.Fatal("expected fourth probe to acquire after 1s spacing")
+	}
+	b.onSuccessAt(now)
+	if b.failing() || !b.ready(now) {
+		t.Fatal("expected failures=0 and ready=true after full AIMD recovery")
 	}
 }

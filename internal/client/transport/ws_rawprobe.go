@@ -20,6 +20,8 @@ import (
 // (a CDN or a WAF) costs speed, not flows. It probes quickly while the answer is
 // not yet good, then once an interval to keep the verdict fresh and to notice a
 // path that stopped carrying raw bytes.
+const defaultRawProbeInterval = 5 * time.Minute
+
 func (c *WsTransport) rawProbeLoop() {
 	ctx := c.ctx
 	interval := c.config.RawProbeInterval
@@ -28,7 +30,7 @@ func (c *WsTransport) rawProbeLoop() {
 		return
 	}
 	if interval == 0 {
-		interval = time.Minute
+		interval = defaultRawProbeInterval
 	}
 	baseRetry := interval / 6
 	if baseRetry < 50*time.Millisecond {
@@ -39,12 +41,18 @@ func (c *WsTransport) rawProbeLoop() {
 
 	var wait time.Duration // the first round runs at once: the pool waits for it
 	fails := 0
+	firstRound := true
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
 		}
+		if !firstRound && (!c.backoff.ready(time.Now()) || c.backoff.failing()) {
+			wait = min(interval, 15*time.Second)
+			continue
+		}
+		firstRound = false
 		// Every entry point is probed: the verdict is per entry point, since two
 		// of them can lead through different CDNs.
 		allOK, anyUnsupported := true, false
@@ -135,7 +143,7 @@ func (c *WsTransport) rawVerified(idx int) bool {
 	}
 	interval := c.config.RawProbeInterval
 	if interval <= 0 {
-		interval = time.Minute
+		interval = defaultRawProbeInterval
 	}
 	return time.Since(time.Unix(0, ok)) < 3*interval
 }
@@ -148,12 +156,33 @@ var errRawProbeUnsupported = errors.New("raw probe not supported by the server")
 // capabilities after it.
 func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 	ep := c.endpoints[idx]
+	releasePacer := func() {}
+	isProbe := false
+	if c.pacer != nil && c.pacer.enabled {
+		var ok bool
+		releasePacer, isProbe, ok = c.pacer.acquire(ctx, &c.backoff, handlers.RawProbeTimeout)
+		if !ok {
+			return errors.New("raw probe skipped during dial backoff/pacing")
+		}
+	}
 	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
+	releasePacer()
 	if err != nil {
 		if strings.Contains(err.Error(), "unexpected HTTP response status") {
+			c.backoff.cancelProbe(isProbe)
 			return fmt.Errorf("%w: %v", errRawProbeUnsupported, err)
 		}
+		if ctx.Err() == nil && c.pacer != nil && c.pacer.enabled {
+			c.backoff.onFailure(time.Now())
+		} else {
+			c.backoff.cancelProbe(isProbe)
+		}
 		return err
+	}
+	if c.pacer != nil && c.pacer.enabled {
+		c.backoff.onSuccessAt(time.Now())
+	} else {
+		c.backoff.cancelProbe(isProbe)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(handlers.RawProbeTimeout))

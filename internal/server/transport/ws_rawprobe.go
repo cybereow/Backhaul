@@ -26,8 +26,8 @@ import (
 // raw flow, because it could not read one.
 const (
 	// defaultRawProbeTTL is how long a successful probe is trusted. The client
-	// probes every minute, so this tolerates a missed round.
-	defaultRawProbeTTL = 150 * time.Second
+	// probes every 5 minutes, so this tolerates missed rounds.
+	defaultRawProbeTTL = 15 * time.Minute
 )
 
 // errRawProbeMismatch: the echo was not what was sent.

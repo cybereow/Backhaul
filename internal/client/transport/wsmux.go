@@ -218,6 +218,8 @@ type WsMuxTransport struct {
 	promotableFlows   map[uint64]*handlers.PumpSwapper
 	gone              goneFlows // under promotableFlowsMu
 	backoff           dialBackoff
+	ctrlBackoff       dialBackoff
+	pacer             *dialPacer
 }
 
 // wsEndpoint is a single tunnel entry point: the domain dialed (which also
@@ -434,6 +436,7 @@ func NewWSMuxClient(parentCtx context.Context, config *WsMuxConfig, logger *logr
 	}
 
 	client.endpoints = buildEndpoints(config.RemoteAddrs, config.EdgeIPs, config.RemoteAddr, config.EdgeIP)
+	client.pacer = newDialPacer(!allEndpointsLoopback(client.endpoints), defaultMaxInFlightDials, defaultMinDialInterval)
 
 	return client
 }
@@ -542,6 +545,8 @@ func (c *WsMuxTransport) Restart() {
 	c.controlFlow = make(chan struct{}, 100)
 	atomic.StoreInt64(&c.lastShrink, 0)
 	c.backoff.reset()
+	c.ctrlBackoff.reset()
+	c.pacer = newDialPacer(!allEndpointsLoopback(c.endpoints), defaultMaxInFlightDials, defaultMinDialInterval)
 
 	c.closeStripeGroups()
 	c.promotableFlowsMu.Lock()
@@ -584,16 +589,18 @@ func (c *WsMuxTransport) channelDialer() {
 		default:
 
 			ep := c.nextEndpoint()
-			tunnelWSConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 3, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
+			tunnelWSConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
 			if err != nil {
-				c.logger.Errorf("control channel dialer: %v (endpoint %s)", err, ep.addr)
+				wait := ctrlRetryWait(c.config.RetryInterval, &c.ctrlBackoff, time.Now())
+				c.logger.Errorf("control channel dialer: %v (endpoint %s, retrying in %s)", err, ep.addr, wait.Round(100*time.Millisecond))
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(c.config.RetryInterval):
+				case <-time.After(wait):
 				}
 				continue
 			}
+			c.ctrlBackoff.reset()
 			// Owned from the moment it exists: if the generation was stopped while
 			// this dial was in flight, own closes the socket and we just leave.
 			if !g.own(tunnelWSConn) {
@@ -829,7 +836,7 @@ func (c *WsMuxTransport) channelHandler(conn *network.WebSocketConn) {
 				atomic.AddInt32(&c.loadConnections, 1)
 				if c.swallowChanSignal() {
 					c.logger.Debug("channel signal absorbed by a recent pool shrink")
-				} else if !c.backoff.ready(time.Now()) && atomic.LoadInt32(&c.pendingDials) > 0 {
+				} else if !c.backoff.ready(time.Now()) {
 					c.logger.Debug("channel signal skipped during dial backoff")
 				} else {
 					c.logger.Debug("channel signal received, initiating tunnel dialer")
@@ -928,6 +935,7 @@ func (c *WsMuxTransport) reconnectControl(old *network.WebSocketConn, oldDone <-
 		ep := c.nextEndpoint()
 		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
 		if err == nil {
+			c.ctrlBackoff.reset()
 			if !g.own(conn) {
 				return
 			}
@@ -945,7 +953,8 @@ func (c *WsMuxTransport) reconnectControl(old *network.WebSocketConn, oldDone <-
 			return
 		}
 
-		c.logger.Errorf("control channel re-dial: %v (endpoint %s)", err, ep.addr)
+		wait := ctrlRetryWait(c.config.RetryInterval, &c.ctrlBackoff, time.Now())
+		c.logger.Errorf("control channel re-dial: %v (endpoint %s, retrying in %s)", err, ep.addr, wait.Round(100*time.Millisecond))
 
 		if time.Now().After(deadline) {
 			c.logger.Warn("control channel could not be re-established within the grace window, falling back to a full restart")
@@ -958,7 +967,7 @@ func (c *WsMuxTransport) reconnectControl(old *network.WebSocketConn, oldDone <-
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(c.config.RetryInterval):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -971,23 +980,18 @@ func (c *WsMuxTransport) tunnelDialer() {
 	// still handshaking. It is handed off to poolConnections once established.
 	atomic.AddInt32(&c.pendingDials, 1)
 
-	// One pool connection was asked for, not one attempt on whichever entry point
-	// is next in turn. With several of them a failure moves on to the next, once
-	// round, instead of retrying the one that just failed: an entry point that is
-	// down (a CDN answering 502) would otherwise swallow every dial that falls to
-	// it - and when that dial is the replacement a rotation on the server is
-	// waiting for, the server only asks again half a minute later, with every
-	// other rotation queued behind it.
-	round := c.endpointRound()
-	retries := 1
-	if len(round) == 1 {
-		retries = 3
+	releasePacer, isProbe, ok := c.pacer.acquire(ctx, &c.backoff, 5*time.Second)
+	if !ok {
+		atomic.AddInt32(&c.pendingDials, -1)
+		return
 	}
+
+	round := c.endpointRound()
 	var tunnelWSConn *network.WebSocketConn
 	var err error
 	for _, ep := range round {
 		c.logger.Debugf("initiating new %s tunnel connection to address %s", c.config.Mode, ep.addr)
-		tunnelWSConn, err = network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/tunnel", c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, retries, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
+		tunnelWSConn, err = network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/tunnel", c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
 		if err == nil {
 			break
 		}
@@ -996,10 +1000,13 @@ func (c *WsMuxTransport) tunnelDialer() {
 			break
 		}
 	}
+	releasePacer()
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)
 		if ctx.Err() == nil {
 			c.backoff.onFailure(time.Now())
+		} else {
+			c.backoff.cancelProbe(isProbe)
 		}
 		return
 	}
@@ -1007,10 +1014,11 @@ func (c *WsMuxTransport) tunnelDialer() {
 	// Own the socket before anything else touches it. If the generation was
 	// stopped while this dial was in flight, own has already closed it.
 	if !g.own(tunnelWSConn) {
+		c.backoff.cancelProbe(isProbe)
 		atomic.AddInt32(&c.pendingDials, -1)
 		return
 	}
-	c.backoff.onSuccess()
+	c.backoff.onSuccessAt(time.Now())
 
 	// Increment active connections counter, then drop the in-flight mark: the
 	// connection is now a live pool member tracked by poolConnections.

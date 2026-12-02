@@ -130,7 +130,7 @@ func (s *WsTransport) claimRawTunnelWithGen(ctx context.Context, g *wsGeneration
 	}
 
 	maxAge := s.config.MaxConnAge
-	retireCutoff := maxAge * 3 / 5
+	retireCutoff := maxAge * 4 / 5
 	freshCutoff := maxAge / 2
 
 	var bestFresh *TunnelChannel
@@ -153,10 +153,6 @@ func (s *WsTransport) claimRawTunnelWithGen(ctx context.Context, g *wsGeneration
 		if maxAge > 0 && time.Since(tc.born) >= retireCutoff {
 			if s.closeIdleTunnel(&tc) {
 				g.release(tc.conn)
-			}
-			select {
-			case s.reqNewConnChan <- struct{}{}:
-			default:
 			}
 			continue
 		}
@@ -217,10 +213,6 @@ func (s *WsTransport) claimRawTunnelWithGen(ctx context.Context, g *wsGeneration
 			if maxAge > 0 && time.Since(tc.born) >= retireCutoff {
 				if s.closeIdleTunnel(&tc) {
 					g.release(tc.conn)
-				}
-				select {
-				case s.reqNewConnChan <- struct{}{}:
-				default:
 				}
 				continue
 			}

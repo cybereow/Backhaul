@@ -461,7 +461,7 @@ func TestClaimRawTunnelPrefersFreshAndRetiresAged(t *testing.T) {
 		mu:      &sync.Mutex{},
 		retired: new(atomic.Bool),
 		rawOK:   true,
-		born:    time.Now().Add(-7 * time.Second), // >= 60% -> should be retired
+		born:    time.Now().Add(-8500 * time.Millisecond), // >= 80% -> should be retired
 	}
 	_, midSrv := makeWsConnPair(t)
 	midTC := TunnelChannel{

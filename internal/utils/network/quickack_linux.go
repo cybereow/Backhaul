@@ -5,8 +5,6 @@ package network
 import (
 	"net"
 	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
 func quickAckControl(fd uintptr) {
@@ -52,22 +50,4 @@ func QuickAckRawConn(conn net.Conn) func() {
 	return func() {
 		_ = raw.Control(quickAckControl)
 	}
-}
-
-// SetNotSentLowat sets Linux TCP_NOTSENT_LOWAT on conn if it is TCP underneath.
-func SetNotSentLowat(conn net.Conn, bytes int) {
-	if bytes <= 0 {
-		return
-	}
-	tcp, ok := unwrapTCPConn(conn)
-	if !ok {
-		return
-	}
-	raw, err := tcp.SyscallConn()
-	if err != nil {
-		return
-	}
-	_ = raw.Control(func(fd uintptr) {
-		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, bytes)
-	})
 }

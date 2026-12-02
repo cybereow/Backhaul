@@ -9,28 +9,19 @@ import (
 	"github.com/musix/backhaul/internal/utils/network"
 )
 
-const (
-	rawReadAheadSize = 4 * 1024
-	rawNotSentLowat  = 128 * 1024
-)
-
 // DetachedRawConn wraps a detached raw tunnel net.Conn (with any read-ahead
-// bytes from WebSocket upgrade/message framing), coalesces small header/control
-// reads via a 4 KiB read-ahead buffer, arms Linux TCP_QUICKACK on small reads,
-// caps unsent kernel buffering via TCP_NOTSENT_LOWAT, tracks unexpected
-// connection death via DeadCh, and supports GracefulRelease on planned swaps.
+// bytes from WebSocket upgrade/message framing), arms Linux TCP_QUICKACK on
+// small reads, tracks unexpected connection death via DeadCh, and supports
+// GracefulRelease on planned swaps so Linux does not emit a TCP RST while
+// unread ACK records sit in SO_RCVBUF.
 type DetachedRawConn struct {
 	net.Conn
-	left      []byte
-	rbuf      []byte
-	rstart    int
-	rend      int
-	rerr      error
-	onClose   func()
-	deadCh    chan struct{}
-	deadOnce  sync.Once
+	left     []byte
+	onClose  func()
+	deadCh   chan struct{}
+	deadOnce sync.Once
 	closeOnce sync.Once
-	quickAck  func()
+	quickAck func()
 }
 
 // NewDetachedRawConn wraps a detached raw socket. If len(left) > 0, it copies
@@ -42,7 +33,6 @@ func NewDetachedRawConn(conn net.Conn, left []byte, onClose func()) *DetachedRaw
 		copy(copied, left)
 	}
 	network.EnableQuickAck(conn)
-	network.SetNotSentLowat(conn, rawNotSentLowat)
 	return &DetachedRawConn{
 		Conn:     conn,
 		left:     copied,
@@ -74,49 +64,14 @@ func (c *DetachedRawConn) Read(p []byte) (int, error) {
 		c.left = c.left[n:]
 		return n, nil
 	}
-	if c.rstart < c.rend {
-		n := copy(p, c.rbuf[c.rstart:c.rend])
-		c.rstart += n
-		return n, nil
-	}
-	if c.rerr != nil {
-		err := c.rerr
-		c.rerr = nil
-		return 0, err
-	}
-	if len(p) >= rawReadAheadSize {
-		n, err := c.Conn.Read(p)
-		if n > 0 && n <= 2048 && c.quickAck != nil {
-			c.quickAck()
-		}
-		if err != nil && !isTimeout(err) {
-			c.markDead()
-		}
-		return n, err
-	}
-	if c.rbuf == nil {
-		c.rbuf = make([]byte, rawReadAheadSize)
-	}
-	n, err := c.Conn.Read(c.rbuf)
-	if n > 0 && n <= 2048 && c.quickAck != nil {
+	n, err := c.Conn.Read(p)
+	if len(p) > 64 && n > 0 && n <= 2048 && c.quickAck != nil {
 		c.quickAck()
 	}
 	if err != nil && !isTimeout(err) {
 		c.markDead()
 	}
-	if n == 0 {
-		return 0, err
-	}
-	copied := copy(p, c.rbuf[:n])
-	if copied < n {
-		c.rstart = copied
-		c.rend = n
-		if err != nil && !isTimeout(err) {
-			c.rerr = err
-		}
-		return copied, nil
-	}
-	return copied, err
+	return n, err
 }
 
 func (c *DetachedRawConn) Write(p []byte) (int, error) {

@@ -509,3 +509,205 @@ func TestClaimRawTunnelPrefersFreshAndRetiresAged(t *testing.T) {
 	require.True(t, agedTC.retired.Load(), "aged connection (>= 60%% MaxConnAge) should be retired")
 	_ = network.EnableQuickAck
 }
+
+func TestHandleLoopPrefersFreshestTunnel(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	s.config.MaxConnAge = 10 * time.Second
+	s.config.Raw = true
+	s.tunnelChannel = make(chan TunnelChannel, 8)
+
+	_, agedSrv := makeWsConnPair(t)
+	agedTC := TunnelChannel{
+		conn:    agedSrv,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   true,
+		born:    time.Now().Add(-8500 * time.Millisecond), // >= 80% -> retired
+	}
+	_, olderSrv := makeWsConnPair(t)
+	olderTC := TunnelChannel{
+		conn:    olderSrv,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   true,
+		born:    time.Now().Add(-4 * time.Second),
+	}
+	_, nonRawSrv := makeWsConnPair(t)
+	nonRawTC := TunnelChannel{
+		conn:    nonRawSrv,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   false,
+		born:    time.Now(),
+	}
+	_, freshestSrv := makeWsConnPair(t)
+	freshestTC := TunnelChannel{
+		conn:    freshestSrv,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   true,
+		born:    time.Now().Add(-200 * time.Millisecond),
+	}
+
+	s.tunnelChannel <- olderTC
+	s.tunnelChannel <- nonRawTC
+	s.tunnelChannel <- freshestTC
+
+	picked, ok := s.pickFreshestTunnel(s.gen, agedTC)
+	require.True(t, ok)
+	require.Equal(t, freshestSrv, picked.conn)
+	require.True(t, agedTC.retired.Load(), "aged connection should be retired")
+	require.Len(t, s.tunnelChannel, 2)
+}
+
+func TestRaw3ConcurrentDownloadThenUploadBurst(t *testing.T) {
+	const (
+		streams     = 12
+		payloadSize = 256 << 10 // 256 KiB per stream
+	)
+
+	// Destination protocol:
+	//   - byte 'p': probe from startWsE2EOpts -> echo 'p'.
+	//   - byte 'D' + 1-byte seed: server sends payloadSize deterministic bytes then closes write.
+	//   - byte 'U' + 1-byte seed: server reads payloadSize deterministic bytes, verifies sha256, replies 1 byte 'O'.
+	var destErr atomic.Value
+	dest := func(c net.Conn) {
+		defer c.Close()
+		var modeBuf [1]byte
+		if _, err := io.ReadFull(c, modeBuf[:]); err != nil {
+			destErr.CompareAndSwap(nil, fmt.Sprintf("read mode: %v", err))
+			return
+		}
+		mode := modeBuf[0]
+		if mode == 'p' {
+			_, _ = c.Write([]byte{'p'})
+			return
+		}
+		var seedBuf [1]byte
+		if _, err := io.ReadFull(c, seedBuf[:]); err != nil {
+			destErr.CompareAndSwap(nil, fmt.Sprintf("read seed: %v", err))
+			return
+		}
+		seed := seedBuf[0]
+		switch mode {
+		case 'D':
+			buf := make([]byte, 32<<10)
+			for i := range buf {
+				buf[i] = seed ^ byte(i)
+			}
+			rem := payloadSize
+			for rem > 0 {
+				n := min(rem, len(buf))
+				if _, err := c.Write(buf[:n]); err != nil {
+					destErr.CompareAndSwap(nil, fmt.Sprintf("download write: %v", err))
+					return
+				}
+				rem -= n
+			}
+		case 'U':
+			h := sha256.New()
+			n, err := io.CopyN(h, c, payloadSize)
+			if err != nil || n != payloadSize {
+				destErr.CompareAndSwap(nil, fmt.Sprintf("upload read (%d/%d): %v", n, payloadSize, err))
+				return
+			}
+			exp := sha256.New()
+			buf := make([]byte, 32<<10)
+			for i := range buf {
+				buf[i] = seed ^ byte(i)
+			}
+			rem := payloadSize
+			for rem > 0 {
+				k := min(rem, len(buf))
+				exp.Write(buf[:k])
+				rem -= k
+			}
+			if string(h.Sum(nil)) != string(exp.Sum(nil)) {
+				destErr.CompareAndSwap(nil, "upload sha256 mismatch")
+				return
+			}
+			_, _ = c.Write([]byte{'O'})
+		default:
+			destErr.CompareAndSwap(nil, fmt.Sprintf("unknown mode %q", mode))
+		}
+	}
+
+	addr, _, cli := startWsE2EOpts(t, dest, e2eOpts{
+		raw:    true,
+		maxAge: 4 * time.Second,
+		pool:   4,
+	})
+	cli.EnableWSPacerForTest()
+
+	runBurst := func(mode byte) {
+		var wg sync.WaitGroup
+		errs := make(chan error, streams)
+		for i := 0; i < streams; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				seed := byte(idx + 1)
+				c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+				if err != nil {
+					errs <- fmt.Errorf("stream %d dial: %w", idx, err)
+					return
+				}
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+				if _, err := c.Write([]byte{mode, seed}); err != nil {
+					errs <- fmt.Errorf("stream %d write header: %w", idx, err)
+					return
+				}
+				if mode == 'D' {
+					got, err := io.ReadAll(c)
+					if err != nil {
+						errs <- fmt.Errorf("stream %d download read: %w", idx, err)
+						return
+					}
+					if len(got) != payloadSize {
+						errs <- fmt.Errorf("stream %d download len=%d want=%d", idx, len(got), payloadSize)
+						return
+					}
+				} else {
+					buf := make([]byte, 32<<10)
+					for j := range buf {
+						buf[j] = seed ^ byte(j)
+					}
+					rem := payloadSize
+					for rem > 0 {
+						k := min(rem, len(buf))
+						if _, err := c.Write(buf[:k]); err != nil {
+							errs <- fmt.Errorf("stream %d upload write: %w", idx, err)
+							return
+						}
+						rem -= k
+					}
+					var ack [1]byte
+					if _, err := io.ReadFull(c, ack[:]); err != nil || ack[0] != 'O' {
+						errs <- fmt.Errorf("stream %d upload ack: %v (%q)", idx, err, ack[0])
+						return
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+	}
+
+	// Phase 1: Download burst (drains pool)
+	runBurst('D')
+	// Phase 2: Immediate Upload burst (tests pool refill under WAN pacer within setupBudget)
+	runBurst('U')
+
+	if v := destErr.Load(); v != nil {
+		t.Fatalf("destination error: %v", v)
+	}
+}

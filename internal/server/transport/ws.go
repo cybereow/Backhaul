@@ -496,7 +496,7 @@ func (s *WsTransport) tunnelListener() {
 				s.logger.Errorf("failed to upgrade connection from %s: %v", r.RemoteAddr, err)
 				return
 			}
-			network.TuneUserConn(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
+			network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
 
 			if r.URL.Path == channelPath {
@@ -851,6 +851,18 @@ func (s *WsTransport) handleLoop() {
 					default:
 					}
 
+					if s.config.MaxConnAge > 0 {
+						picked, ok := s.pickFreshestTunnel(g, tunnelConnection)
+						if !ok {
+							select {
+							case s.reqNewConnChan <- struct{}{}:
+							default:
+							}
+							continue loop
+						}
+						tunnelConnection = picked
+					}
+
 					// Rotation may have closed this connection while it sat in the
 					// queue: it holds its hand-over lock for good, so waiting for the
 					// lock below would never end. Take the next one instead.
@@ -1029,6 +1041,59 @@ func (s *WsTransport) handleLoop() {
 			}
 		}
 	}
+}
+
+// pickFreshestTunnel evaluates first plus a non-blocking snapshot of
+// s.tunnelChannel, retiring any idle connection that has reached 4/5 of
+// MaxConnAge and returning the youngest remaining candidate (preferring rawOK
+// when raw mode is active). Non-selected candidates are requeued.
+func (s *WsTransport) pickFreshestTunnel(g *wsGeneration, first TunnelChannel) (TunnelChannel, bool) {
+	retireCutoff := s.config.MaxConnAge * 4 / 5
+	preferRaw := s.config.Raw
+
+	var best TunnelChannel
+	hasBest := false
+
+	consider := func(tc TunnelChannel) {
+		if tc.isRetired() {
+			return
+		}
+		if time.Since(tc.born) >= retireCutoff {
+			if s.closeIdleTunnel(&tc) {
+				g.release(tc.conn)
+			}
+			return
+		}
+		if !hasBest {
+			best = tc
+			hasBest = true
+			return
+		}
+		better := false
+		if preferRaw && tc.rawOK != best.rawOK {
+			better = tc.rawOK
+		} else {
+			better = tc.born.After(best.born)
+		}
+		if better {
+			s.requeueOrClose(g, best)
+			best = tc
+		} else {
+			s.requeueOrClose(g, tc)
+		}
+	}
+
+	consider(first)
+	n := len(s.tunnelChannel)
+	for i := 0; i < n; i++ {
+		select {
+		case tc := <-s.tunnelChannel:
+			consider(tc)
+		default:
+			return best, hasBest
+		}
+	}
+	return best, hasBest
 }
 
 // rotateReplaceWait bounds how long an aging idle tunnel connection waits for

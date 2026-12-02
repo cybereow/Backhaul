@@ -97,6 +97,52 @@ func TestDialPacerDropsWhenQueueExceedsMaxWaitAndAbortsOnBackoff(t *testing.T) {
 	}
 }
 
+func TestDialPacerBurstRefillsWithinSetupBudget(t *testing.T) {
+	p := newBurstDialPacer(true, 6, 6, 20*time.Millisecond)
+	ctx := context.Background()
+
+	var inFlight atomic.Int32
+	var maxSeen atomic.Int32
+	var succeeded atomic.Int32
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, _, ok := p.acquire(ctx, nil, 2*time.Second)
+			if !ok {
+				t.Errorf("expected burst acquire to succeed")
+				return
+			}
+			succeeded.Add(1)
+			cur := inFlight.Add(1)
+			for {
+				m := maxSeen.Load()
+				if cur <= m || maxSeen.CompareAndSwap(m, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			inFlight.Add(-1)
+			rel()
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	if succeeded.Load() != 16 {
+		t.Fatalf("succeeded = %d, want 16", succeeded.Load())
+	}
+	if maxSeen.Load() > 6 {
+		t.Fatalf("max concurrent dials = %d, want <= 6", maxSeen.Load())
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("burst took %v, expected < 1s", elapsed)
+	}
+}
+
 func TestAllEndpointsLoopback(t *testing.T) {
 	if !allEndpointsLoopback([]wsEndpoint{{addr: "127.0.0.1:8080"}, {addr: "localhost:9090"}}) {
 		t.Fatal("expected loopback endpoints to return true")

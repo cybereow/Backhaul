@@ -143,9 +143,15 @@ func NewWSClient(parentCtx context.Context, config *WsConfig, logger *logrus.Log
 	client.endpoints = buildEndpoints(config.RemoteAddrs, config.EdgeIPs, config.RemoteAddr, config.EdgeIP)
 	client.rawOKAt = make([]atomic.Int64, len(client.endpoints))
 	client.rawFirst = make(chan struct{})
-	client.pacer = newDialPacer(!allEndpointsLoopback(client.endpoints), defaultMaxInFlightDials, defaultMinDialInterval)
+	client.pacer = newBurstDialPacer(!allEndpointsLoopback(client.endpoints), defaultWSMaxInFlightDials, defaultWSDialBurst, defaultWSDialInterval)
 
 	return client
+}
+
+// EnableWSPacerForTest forces the production WS burst pacer on even when
+// dialing loopback addresses in E2E tests.
+func (c *WsTransport) EnableWSPacerForTest() {
+	c.pacer = newBurstDialPacer(true, defaultWSMaxInFlightDials, defaultWSDialBurst, defaultWSDialInterval)
 }
 
 func (c *WsTransport) Start() {
@@ -232,7 +238,7 @@ func (c *WsTransport) Restart() {
 	c.rawFirstOnce = sync.Once{}
 	c.backoff.reset()
 	c.ctrlBackoff.reset()
-	c.pacer = newDialPacer(!allEndpointsLoopback(c.endpoints), defaultMaxInFlightDials, defaultMinDialInterval)
+	c.pacer = newBurstDialPacer(!allEndpointsLoopback(c.endpoints), defaultWSMaxInFlightDials, defaultWSDialBurst, defaultWSDialInterval)
 	c.controlFlow = make(chan struct{}, 100)
 	c.rawSwapMu.Lock()
 	c.rawSwappers = nil

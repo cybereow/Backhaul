@@ -16,6 +16,10 @@ func setSendBuf(fd int, size int) error {
 	return syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, size)
 }
 
+func setRecvBufForce(fd int, size int) error {
+	return nil
+}
+
 // setSendBufForce is the force-only send-buffer setter used for derived defaults
 // (see the Linux build). There is no SO_SNDBUFFORCE equivalent off Linux, and
 // the autotuning-disable + wmem_max-clamp hazard it guards against is

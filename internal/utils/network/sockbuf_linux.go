@@ -31,6 +31,13 @@ func setSendBuf(fd int, size int) error {
 	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, size)
 }
 
+// setRecvBufForce sets the receive buffer ONLY via SO_RCVBUFFORCE so an
+// unprivileged container keeps Linux TCP receive-buffer autotuning instead of
+// pinning to a clamped rmem_max value.
+func setRecvBufForce(fd int, size int) error {
+	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, size)
+}
+
 // setSendBufForce sets the send buffer ONLY via SO_SNDBUFFORCE and does NOT fall
 // back to a plain SO_SNDBUF when that fails. This is for a *derived default*
 // (not an operator-requested size), where the plain fallback would do more harm

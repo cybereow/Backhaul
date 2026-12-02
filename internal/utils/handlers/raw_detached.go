@@ -65,7 +65,7 @@ func (c *DetachedRawConn) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	n, err := c.Conn.Read(p)
-	if n > 0 && n <= 2048 && c.quickAck != nil {
+	if len(p) > 64 && n > 0 && n <= 2048 && c.quickAck != nil {
 		c.quickAck()
 	}
 	if err != nil && !isTimeout(err) {

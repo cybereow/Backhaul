@@ -83,6 +83,8 @@ func (c *WsTransport) localDialerRawResumable(g *wsGeneration, tunnelCon *networ
 		tunnelCon.Close()
 		return
 	}
+	network.EnableQuickAck(localConnection)
+	network.SetNotSentLowat(localConnection, 128*1024)
 
 	left, raw := tunnelCon.Detach()
 	if !g.own(raw) {

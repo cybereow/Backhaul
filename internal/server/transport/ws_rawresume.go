@@ -74,6 +74,8 @@ func (s *WsTransport) runRawResumableFlow(
 ) {
 	defer grant.Release()
 
+	network.EnableQuickAck(userConn)
+	network.SetNotSentLowat(userConn, 128*1024)
 	left, raw := tunnelConn.Detach()
 	leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tunnelConn) })
 	sw := handlers.NewPromotablePump(ctx, s.config.ProxyProtocol, userConn, handlers.NewHalfCloseConn(leg), s.logger, s.usageMonitor, userConn.LocalAddr().(*net.TCPAddr).Port, s.config.Sniffer)

@@ -22,10 +22,11 @@ func TuneConnForce(conn net.Conn, rcvBuf, sndBuf int, nodelay bool, keepAlive ti
 	tuneConn(conn, rcvBuf, sndBuf, nodelay, keepAlive, true)
 }
 
-// SetWindowClamp caps the TCP advertised receive window via TCP_WINDOW_CLAMP
-// without disabling Linux TCP autotuning or requiring CAP_NET_ADMIN.
-func SetWindowClamp(conn net.Conn, maxWindow int) {
-	if maxWindow <= 0 {
+// ClampContainerSocket bounds both receive (TCP_WINDOW_CLAMP) and unsent send
+// (TCP_NOTSENT_LOWAT) kernel buffers without disabling Linux TCP autotuning or
+// requiring CAP_NET_ADMIN.
+func ClampContainerSocket(conn net.Conn, rcvWindow, notSentLowat int) {
+	if rcvWindow <= 0 && notSentLowat <= 0 {
 		return
 	}
 	for {
@@ -44,7 +45,12 @@ func SetWindowClamp(conn net.Conn, maxWindow int) {
 		return
 	}
 	_ = raw.Control(func(fd uintptr) {
-		_ = setWindowClamp(int(fd), maxWindow)
+		if rcvWindow > 0 {
+			_ = setWindowClamp(int(fd), rcvWindow)
+		}
+		if notSentLowat > 0 {
+			_ = setNotSentLowat(int(fd), notSentLowat)
+		}
 	})
 }
 

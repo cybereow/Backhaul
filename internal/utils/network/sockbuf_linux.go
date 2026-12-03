@@ -60,3 +60,11 @@ func setSendBufForce(fd int, size int) error {
 func setWindowClamp(fd int, size int) error {
 	return unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, size)
 }
+
+// setNotSentLowat bounds unsent bytes queued in the kernel send buffer via
+// TCP_NOTSENT_LOWAT. Unlike SO_SNDBUF, it works without CAP_NET_ADMIN and
+// keeps Linux TCP send-buffer autotuning active while preventing multi-MB
+// unsent sk_buff buildup and bufferbloat.
+func setNotSentLowat(fd int, size int) error {
+	return unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, size)
+}

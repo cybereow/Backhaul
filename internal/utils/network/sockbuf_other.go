@@ -32,3 +32,7 @@ func setSendBufForce(fd int, size int) error {
 func setWindowClamp(fd int, size int) error {
 	return nil
 }
+
+func setNotSentLowat(fd int, size int) error {
+	return nil
+}

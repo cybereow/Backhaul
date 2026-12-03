@@ -788,7 +788,17 @@ func (p *PumpSwapper) spliceRemainder(dst, src net.Conn, pre []byte, counter *at
 			return false
 		}
 	}
-	n64, cerr := io.Copy(dst, src)
+	var n64 int64
+	var cerr error
+	_, dstTCP := dst.(*net.TCPConn)
+	_, srcTCP := src.(*net.TCPConn)
+	if dstTCP && srcTCP {
+		n64, cerr = io.Copy(dst, src)
+	} else {
+		bufPtr := copyBufferPool.Get().(*[]byte)
+		n64, cerr = io.CopyBuffer(onlyWriter{dst}, src, *bufPtr)
+		copyBufferPool.Put(bufPtr)
+	}
 	counter.Add(uint64(n64))
 	if sniffer && n64 > 0 {
 		usage.AddOrUpdatePort(remotePort, uint64(n64))

@@ -141,7 +141,7 @@ func NewWSClient(parentCtx context.Context, config *WsConfig, logger *logrus.Log
 	client.endpoints = buildEndpoints(config.RemoteAddrs, config.EdgeIPs, config.RemoteAddr, config.EdgeIP)
 	client.rawOKAt = make([]atomic.Int64, len(client.endpoints))
 	client.rawFirst = make(chan struct{})
-	client.gov = newDialGovernor(!allEndpointsLoopback(client.endpoints))
+	client.gov = newDialGovernor(!allEndpointsLoopback(client.endpoints), config.ConnPoolSize, len(client.endpoints))
 
 	return client
 }
@@ -234,8 +234,7 @@ func (c *WsTransport) Restart() {
 	}
 	c.rawFirst = make(chan struct{})
 	c.rawFirstOnce = sync.Once{}
-	c.gov.reset()
-	c.gov.setEnabled(!allEndpointsLoopback(c.endpoints))
+	c.gov.configure(!allEndpointsLoopback(c.endpoints), c.config.ConnPoolSize, len(c.endpoints))
 	c.controlFlow = make(chan struct{}, 100)
 	c.rawSwapMu.Lock()
 	c.rawSwappers = nil
@@ -272,6 +271,7 @@ func (c *WsTransport) channelDialer() {
 				continue
 			}
 			ep := c.nextEndpoint()
+			dialStart := time.Now()
 			tunnelWSConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
 			rel()
 			if err != nil {
@@ -290,7 +290,7 @@ func (c *WsTransport) channelDialer() {
 				}
 				continue
 			}
-			c.gov.onSuccess(time.Now())
+			c.gov.onSuccess(time.Now(), time.Since(dialStart))
 			// Owned from the moment it exists: if the generation was stopped while
 			// this dial was in flight, own closes the socket and we just leave.
 			if !g.own(tunnelWSConn) {
@@ -599,10 +599,11 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 		// retry=1: the dialer's own retry loop would spend most of the window
 		// backing off against one endpoint, and each failure is worth logging.
 		ep := c.nextEndpoint()
+		dialStart := time.Now()
 		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
 		rel()
 		if err == nil {
-			c.gov.onSuccess(time.Now())
+			c.gov.onSuccess(time.Now(), time.Since(dialStart))
 			if !g.own(conn) {
 				return
 			}
@@ -781,6 +782,7 @@ func (c *WsTransport) tunnelDialer() {
 	}
 
 	// Dial to the tunnel server (retry=1 so dialGovernor controls retry pacing).
+	dialStart := time.Now()
 	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	releaseGov()
 	if err != nil {
@@ -804,7 +806,7 @@ func (c *WsTransport) tunnelDialer() {
 		atomic.AddInt32(&c.pendingDials, -1)
 		return
 	}
-	c.gov.onSuccess(time.Now())
+	c.gov.onSuccess(time.Now(), time.Since(dialStart))
 	defer g.release(tunnelConn)
 
 	// Increment active connections counter. The matching decrement runs exactly

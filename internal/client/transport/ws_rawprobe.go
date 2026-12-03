@@ -165,6 +165,7 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 			return errors.New("raw probe skipped during dial backoff/pacing")
 		}
 	}
+	dialStart := time.Now()
 	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	releaseGov()
 	if err != nil {
@@ -180,7 +181,7 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 		return err
 	}
 	if c.gov.isEnabled() {
-		c.gov.onSuccess(time.Now())
+		c.gov.onSuccess(time.Now(), time.Since(dialStart))
 	} else {
 		c.gov.cancelProbe(isProbe)
 	}

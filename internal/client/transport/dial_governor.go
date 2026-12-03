@@ -2,11 +2,14 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/musix/backhaul/internal/utils/network"
 )
 
 type dialKind int
@@ -18,31 +21,30 @@ const (
 )
 
 const (
-	govInitCwnd = 4.0
-	govMinCwnd  = 1.0
-	govMaxCwnd  = 6.0
-
-	govInitRate = 6.0 // dials/sec
-	govMinRate  = 0.5
-	govMaxRate  = 10.0
-
-	govCwndStep = 0.25
-	govRateStep = 0.25
+	minDialLaunchGap = 10 * time.Millisecond
+	minRTTWindow     = 5 * time.Minute
 )
 
 // dialGovernor coordinates all outbound ws/wss dials (control, tunnel, probe)
-// under a single adaptive AIMD controller. When the control channel is down,
-// tunnel and probe dials are suppressed; when any dial fails (e.g. 502, 429, or
-// timeout), simultaneous failures within 1s are deduplicated into one backoff
-// epoch, concurrency drops to 1, rate halves, and only a single probe is
-// allowed through until recovery succeeds.
+// using TCP-style self-tuning congestion control driven by live network signals:
+//   - Capacity ceiling (maxCwnd) is derived from idleCeiling(poolSize, 0).
+//   - Launch pacing is derived from srtt / cwnd (no fixed dials/sec cap).
+//   - Early RTT inflation (dialDur > 2.5*minDialRTT + 150ms) triggers
+//     pre-emptive ssthresh/cwnd reduction before 429/timeout occurs.
+//   - Explicit HTTP Retry-After headers are honored directly on 429/503.
+//   - When control is down, all tunnel and probe dials are suppressed.
 type dialGovernor struct {
 	enabled     atomic.Bool
 	controlDown atomic.Bool
 
 	mu           sync.Mutex
+	initCwnd     float64
+	maxCwnd      float64
 	cwnd         float64
-	rate         float64
+	ssthresh     float64
+	srtt         time.Duration
+	minDialRTT   time.Duration
+	minRTTAt     time.Time
 	inFlight     int
 	nextAt       time.Time
 	backoffUntil time.Time
@@ -52,11 +54,17 @@ type dialGovernor struct {
 	wake         chan struct{}
 }
 
-func newDialGovernor(enabled bool) *dialGovernor {
+func newDialGovernor(enabled bool, poolSize, numEndpoints int) *dialGovernor {
+	initCwnd := float64(max(2, numEndpoints))
+	maxCwnd := float64(max(2, idleCeiling(poolSize, 0)))
+	if initCwnd > maxCwnd {
+		initCwnd = maxCwnd
+	}
 	g := &dialGovernor{
-		cwnd: govInitCwnd,
-		rate: govInitRate,
-		wake: make(chan struct{}),
+		initCwnd: initCwnd,
+		maxCwnd:  maxCwnd,
+		cwnd:     initCwnd,
+		wake:     make(chan struct{}),
 	}
 	g.enabled.Store(enabled)
 	return g
@@ -72,6 +80,34 @@ func (g *dialGovernor) setEnabled(v bool) {
 	}
 	g.enabled.Store(v)
 	g.mu.Lock()
+	g.notifyLocked()
+	g.mu.Unlock()
+}
+
+func (g *dialGovernor) configure(enabled bool, poolSize, numEndpoints int) {
+	if g == nil {
+		return
+	}
+	initCwnd := float64(max(2, numEndpoints))
+	maxCwnd := float64(max(2, idleCeiling(poolSize, 0)))
+	if initCwnd > maxCwnd {
+		initCwnd = maxCwnd
+	}
+	g.controlDown.Store(false)
+	g.enabled.Store(enabled)
+	g.mu.Lock()
+	g.initCwnd = initCwnd
+	g.maxCwnd = maxCwnd
+	g.cwnd = initCwnd
+	g.ssthresh = 0
+	g.srtt = 0
+	g.minDialRTT = 0
+	g.minRTTAt = time.Time{}
+	g.nextAt = time.Time{}
+	g.backoffUntil = time.Time{}
+	g.failures = 0
+	g.lastFailAt = time.Time{}
+	g.probing = false
 	g.notifyLocked()
 	g.mu.Unlock()
 }
@@ -99,8 +135,11 @@ func (g *dialGovernor) reset() {
 	}
 	g.controlDown.Store(false)
 	g.mu.Lock()
-	g.cwnd = govInitCwnd
-	g.rate = govInitRate
+	g.cwnd = g.initCwnd
+	g.ssthresh = 0
+	g.srtt = 0
+	g.minDialRTT = 0
+	g.minRTTAt = time.Time{}
 	g.nextAt = time.Time{}
 	g.backoffUntil = time.Time{}
 	g.failures = 0
@@ -162,35 +201,72 @@ func (g *dialGovernor) cancelProbe(isProbe bool) {
 	g.mu.Unlock()
 }
 
-func (g *dialGovernor) onSuccess(now time.Time) {
+func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
 	if !g.isEnabled() {
 		return
 	}
 	g.mu.Lock()
+	defer g.mu.Unlock()
+
 	g.probing = false
+	if dialDur > 0 {
+		if g.minDialRTT == 0 || dialDur < g.minDialRTT || now.Sub(g.minRTTAt) > minRTTWindow {
+			g.minDialRTT = dialDur
+			g.minRTTAt = now
+		}
+		if g.srtt == 0 {
+			g.srtt = dialDur
+		} else {
+			g.srtt = (g.srtt*4 + dialDur) / 5
+		}
+	}
+
 	if g.failures > 0 {
 		g.failures /= 2
 		if g.failures > 0 {
-			g.backoffUntil = now.Add(time.Second)
+			probeWait := g.srtt
+			if probeWait < 500*time.Millisecond {
+				probeWait = 500 * time.Millisecond
+			}
+			g.backoffUntil = now.Add(probeWait)
 		} else {
 			g.backoffUntil = time.Time{}
 		}
+		g.notifyLocked()
+		return
+	}
+
+	g.backoffUntil = time.Time{}
+
+	// Early congestion signal: handshake RTT spiked well above baseline
+	// (edge queueing handshakes before explicit 429/timeout).
+	if dialDur > 0 && g.minDialRTT > 0 && dialDur > g.minDialRTT*5/2 && dialDur-g.minDialRTT > 150*time.Millisecond && g.cwnd > 1.0 {
+		next := g.cwnd * 0.75
+		if next < 1.0 {
+			next = 1.0
+		}
+		g.ssthresh = next
+		g.cwnd = next
+		g.notifyLocked()
+		return
+	}
+
+	// TCP-style Slow-Start below ssthresh, Congestion Avoidance above ssthresh.
+	if g.ssthresh == 0 || g.cwnd < g.ssthresh {
+		g.cwnd = min(g.maxCwnd, g.cwnd+1.0)
 	} else {
-		g.backoffUntil = time.Time{}
-		if g.cwnd < govMaxCwnd {
-			g.cwnd = min(govMaxCwnd, g.cwnd+govCwndStep)
-		}
-		if g.rate < govMaxRate {
-			g.rate = min(govMaxRate, g.rate+govRateStep)
-		}
+		g.cwnd = min(g.maxCwnd, g.cwnd+1.0/g.cwnd)
 	}
 	g.notifyLocked()
-	g.mu.Unlock()
 }
 
 func isRateOrTimeoutErr(err error) bool {
 	if err == nil {
 		return false
+	}
+	var httpErr *network.DialHTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == 429 {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "429") ||
@@ -207,22 +283,30 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 	defer g.mu.Unlock()
 
 	g.probing = false
-	g.cwnd = govMinCwnd
-	if next := g.rate * 0.5; next >= govMinRate {
-		g.rate = next
-	} else {
-		g.rate = govMinRate
+	if g.cwnd > 1.0 {
+		thresh := g.cwnd * 0.5
+		if thresh < 1.0 {
+			thresh = 1.0
+		}
+		g.ssthresh = thresh
 	}
+	g.cwnd = 1.0
 
 	if g.lastFailAt.IsZero() || now.Sub(g.lastFailAt) >= time.Second {
 		g.failures++
 		g.lastFailAt = now
 	}
 
-	base := time.Second
+	var retryAfter time.Duration
+	var httpErr *network.DialHTTPError
+	if errors.As(err, &httpErr) && httpErr.RetryAfter > 0 {
+		retryAfter = httpErr.RetryAfter
+	}
+
+	base := max(g.srtt, time.Second)
 	maxWait := 30 * time.Second
 	if isRateOrTimeoutErr(err) {
-		base = 2 * time.Second
+		base = max(g.srtt*2, 2*time.Second)
 		maxWait = 60 * time.Second
 	}
 	shift := g.failures - 1
@@ -236,8 +320,10 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 	if wait > maxWait {
 		wait = maxWait
 	}
-	// Jitter [0.75, 1.25]
 	jittered := time.Duration(float64(wait) * (0.75 + 0.5*rand.Float64()))
+	if retryAfter > jittered {
+		jittered = retryAfter
+	}
 	until := now.Add(jittered)
 	if until.After(g.backoffUntil) {
 		g.backoffUntil = until
@@ -284,11 +370,7 @@ func (g *dialGovernor) acquire(ctx context.Context, kind dialKind, maxWait time.
 		}
 
 		if now.Before(g.backoffUntil) {
-			if kind != dialKindControl {
-				g.mu.Unlock()
-				return nil, false, false
-			}
-			if g.backoffUntil.After(deadline) {
+			if kind != dialKindControl || g.backoffUntil.After(deadline) {
 				g.mu.Unlock()
 				return nil, false, false
 			}
@@ -328,10 +410,7 @@ func (g *dialGovernor) acquire(ctx context.Context, kind dialKind, maxWait time.
 			continue
 		}
 
-		maxInFlight := int(g.cwnd)
-		if maxInFlight < 1 {
-			maxInFlight = 1
-		}
+		maxInFlight := max(1, int(g.cwnd))
 		if g.inFlight >= maxInFlight {
 			rem := deadline.Sub(now)
 			wake := g.wake
@@ -349,23 +428,33 @@ func (g *dialGovernor) acquire(ctx context.Context, kind dialKind, maxWait time.
 			continue
 		}
 
-		interval := time.Duration(float64(time.Second) / g.rate)
-		earliest := now.Add(-time.Duration(maxInFlight-1) * interval)
-		if g.nextAt.IsZero() || g.nextAt.Before(earliest) {
-			g.nextAt = earliest
+		// Pacing interval derived dynamically from srtt / cwnd (no fixed dials/sec).
+		var interval time.Duration
+		if g.srtt > 0 {
+			interval = g.srtt / time.Duration(maxInFlight)
+			if interval < minDialLaunchGap {
+				interval = minDialLaunchGap
+			}
 		}
-		launch := g.nextAt
-		if launch.Before(now) {
-			launch = now
-		}
-		wait := launch.Sub(now)
-		if now.Add(wait).After(deadline) {
-			g.mu.Unlock()
-			return nil, false, false
+		var wait time.Duration
+		if interval > 0 {
+			earliest := now.Add(-time.Duration(maxInFlight-1) * interval)
+			if g.nextAt.IsZero() || g.nextAt.Before(earliest) {
+				g.nextAt = earliest
+			}
+			launch := g.nextAt
+			if launch.Before(now) {
+				launch = now
+			}
+			wait = launch.Sub(now)
+			if now.Add(wait).After(deadline) {
+				g.mu.Unlock()
+				return nil, false, false
+			}
+			g.nextAt = g.nextAt.Add(interval)
 		}
 
 		g.inFlight++
-		g.nextAt = g.nextAt.Add(interval)
 		isProbe = g.failures > 0
 		if isProbe {
 			g.probing = true

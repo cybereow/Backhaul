@@ -91,6 +91,7 @@ type WsConfig struct {
 	MaxConnAge    time.Duration // idle pool connections are replaced at this age (0 = never); see RotationPlan
 	ResumeWindow  time.Duration // how long a resumable raw flow waits for a fresh tunnel after an unannounced drop (0 = default 30s, <0 = off)
 	Raw           bool          // use raw flows (see handlers.RawFlowPrefix) while the path is verified to carry them; framed otherwise
+	RawReplay     string        // "auto" (default), "always", or "off"
 	RawProbeTTL   time.Duration // how long a successful probe is trusted (0 = default)
 	SO_RCVBUF     int
 	SO_SNDBUF     int
@@ -937,11 +938,11 @@ func (s *WsTransport) handleLoop() {
 					var raw3ID uint64
 					var raw3Grant *handlers.ReplayGrant
 					flowID := ""
-					if useRaw && wantResume && caps&handlers.CapRawReplay != 0 {
+					useRaw3 := useRaw && wantResume && s.config.RawReplay != "off" && s.config.ResumeWindow >= 0 && caps&handlers.CapRawReplay != 0
+					allowOffload := useRaw3 && s.config.RawReplay != "always" && caps&handlers.CapRawSpliceOffload != 0
+					if useRaw3 {
 						raw3ID = newFlowID()
-						if s.config.ResumeWindow >= 0 {
-							raw3Grant = handlers.DefaultReplayBudget.Open(false)
-						}
+						raw3Grant = handlers.DefaultReplayBudget.Open(false)
 						if raw3Grant != nil {
 							open = handlers.RawFlowReplayPrefix + formatRawFlowID(raw3ID) + "|" + open
 						} else {
@@ -1002,7 +1003,7 @@ func (s *WsTransport) handleLoop() {
 					if !g.start(func() {
 						defer atomic.AddInt32(&s.activeFlows, -1)
 						if raw3ID != 0 {
-							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant)
+							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant, allowOffload)
 							return
 						}
 						defer g.release(tunnelConn)

@@ -55,6 +55,7 @@ type ServerConfig struct {
 	MuxWSFraming         bool          `toml:"mux_ws_framing"` // wsmux/wssmux: carry every mux leg as standards-framed RFC 6455 binary messages, negotiated with the backhaul-mux-v1 subprotocol. Enabled by default (a server rejects peers that do not offer it); set false on BOTH ends for the legacy raw mode. Ignored by other transports.
 	MuxHalfClose         bool          `toml:"mux_half_close"` // wsmux/wssmux (mux_version >= 2): plain flows carry a request-EOF-then-reply-safe (directional EOF) envelope. STRICT: upgrades from clients that do not offer the halfclose-v1 capability are rejected. Default false. Promotable flows (promote_bytes) keep legacy full-close semantics. Ignored by other transports.
 	Raw                  bool          `toml:"raw"`            // ws/wss server: after the flow-open message the tunnel connection carries plain bytes (or RAW3 enveloped raw bytes when cdn_max_age / resume_window is enabled), not WebSocket frames. Both server and client must set raw = true. Default false. Ignored by other transports.
+	RawReplay            string        `toml:"raw_replay"`     // ws/wss raw = true: "auto" (default: start on RAW3 with replay, offload bulk flows >= 512 KiB/128 ms in-place to zero-copy splice(2)), "always" (keep RAW3 replay on all flows), or "off" (pure RAW2 zero-copy splice(2) with planned rotation).
 	Path                 string        `toml:"path"`
 	Fallback             string        `toml:"fallback"`
 	TLSEngine            string        `toml:"tls_engine"`

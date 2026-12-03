@@ -16,12 +16,13 @@ import (
 // unread ACK records sit in SO_RCVBUF.
 type DetachedRawConn struct {
 	net.Conn
-	left     []byte
-	onClose  func()
-	deadCh   chan struct{}
-	deadOnce sync.Once
+	tcp       *net.TCPConn
+	left      []byte
+	onClose   func()
+	deadCh    chan struct{}
+	deadOnce  sync.Once
 	closeOnce sync.Once
-	quickAck func()
+	quickAck  func()
 }
 
 // NewDetachedRawConn wraps a detached raw socket. If len(left) > 0, it copies
@@ -33,8 +34,10 @@ func NewDetachedRawConn(conn net.Conn, left []byte, onClose func()) *DetachedRaw
 		copy(copied, left)
 	}
 	network.EnableQuickAck(conn)
+	tcp, _ := conn.(*net.TCPConn)
 	return &DetachedRawConn{
 		Conn:     conn,
+		tcp:      tcp,
 		left:     copied,
 		onClose:  onClose,
 		deadCh:   make(chan struct{}),
@@ -56,6 +59,31 @@ func (c *DetachedRawConn) DeadCh() <-chan struct{} {
 // NetConn returns the underlying net.Conn.
 func (c *DetachedRawConn) NetConn() net.Conn {
 	return c.Conn
+}
+
+// TakeLeft drains any unconsumed read-ahead bytes and returns them along with
+// the underlying net.Conn so a caller can transition to in-kernel splice(2).
+func (c *DetachedRawConn) TakeLeft() ([]byte, net.Conn) {
+	left := c.left
+	c.left = nil
+	return left, c.Conn
+}
+
+// WriteRecord writes hdr followed by payload in a single writev(2) syscall
+// when the underlying connection is a *net.TCPConn, avoiding a userspace copy.
+func (c *DetachedRawConn) WriteRecord(hdr, payload []byte) (int, error) {
+	if c.tcp != nil {
+		bufs := net.Buffers{hdr, payload}
+		n64, err := bufs.WriteTo(c.tcp)
+		if err != nil && !isTimeout(err) {
+			c.markDead()
+		}
+		return int(n64), err
+	}
+	buf := make([]byte, len(hdr)+len(payload))
+	copy(buf, hdr)
+	copy(buf[len(hdr):], payload)
+	return c.Write(buf)
 }
 
 func (c *DetachedRawConn) Read(p []byte) (int, error) {

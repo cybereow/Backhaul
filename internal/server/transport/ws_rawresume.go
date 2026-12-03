@@ -71,6 +71,7 @@ func (s *WsTransport) runRawResumableFlow(
 	flowID uint64,
 	remoteAddr string,
 	grant *handlers.ReplayGrant,
+	allowOffload bool,
 ) {
 	defer grant.Release()
 
@@ -91,6 +92,9 @@ func (s *WsTransport) runRawResumableFlow(
 			return
 		}
 		sw.SetResumeWindow(s.config.ResumeWindow)
+		if allowOffload {
+			sw.EnableRawSpliceOffload()
+		}
 	}
 
 	f := &rawResumableFlow{
@@ -137,6 +141,9 @@ func (s *WsTransport) rawRotateLoop(ctx context.Context, f *rawResumableFlow) {
 
 		if f.currentEpoch() != epoch {
 			continue
+		}
+		if f.sw.RawOffloaded() {
+			return
 		}
 
 		var err error

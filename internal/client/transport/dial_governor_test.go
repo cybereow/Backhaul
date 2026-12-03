@@ -141,4 +141,9 @@ func TestDialGovernorDeduplicatesFailuresHonorsRetryAfterAndSingleProbes(t *test
 	if wait < 11900*time.Millisecond {
 		t.Fatalf("wait with Retry-After=12s = %v, want >= 11.9s", wait)
 	}
+
+	err503 := &network.DialHTTPError{StatusCode: 503, Err: errors.New("unexpected HTTP response status: 503")}
+	if !isRateOrTimeoutErr(err503) {
+		t.Fatal("expected HTTP 503 to be recognized as a rate/congestion signal")
+	}
 }

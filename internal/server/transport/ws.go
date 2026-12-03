@@ -432,7 +432,7 @@ func (s *WsTransport) tunnelListener() {
 	// directions to prevent OOMKill and bufferbloat.
 	var rcvClamp, sendLowat int
 	if bufCap := proclimits.SocketBufferCap(); bufCap > 0 {
-		rcvClamp = max(256<<10, bufCap/2)
+		rcvClamp = bufCap
 		sendLowat = max(256<<10, bufCap/4)
 		s.logger.Infof("container memory limit detected: clamping ws TCP window to %d KB and notsent_lowat to %d KB (preserving autotuning)", rcvClamp>>10, sendLowat>>10)
 	}

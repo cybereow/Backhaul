@@ -282,11 +282,12 @@ func isRateOrTimeoutErr(err error) bool {
 		return false
 	}
 	var httpErr *network.DialHTTPError
-	if errors.As(err, &httpErr) && httpErr.StatusCode == 429 {
+	if errors.As(err, &httpErr) && (httpErr.StatusCode == 429 || httpErr.StatusCode == 503) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "429") ||
+		strings.Contains(msg, "503") ||
 		strings.Contains(msg, "i/o timeout") ||
 		strings.Contains(msg, "deadline exceeded") ||
 		strings.Contains(msg, "timed out")

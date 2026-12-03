@@ -149,7 +149,7 @@ func NewWSClient(parentCtx context.Context, config *WsConfig, logger *logrus.Log
 // EnableWSPacerForTest forces the production WS dial governor on even when
 // dialing loopback addresses in E2E tests.
 func (c *WsTransport) EnableWSPacerForTest() {
-	c.gov = newDialGovernor(true)
+	c.gov.setEnabled(true)
 }
 
 func (c *WsTransport) Start() {
@@ -234,7 +234,8 @@ func (c *WsTransport) Restart() {
 	}
 	c.rawFirst = make(chan struct{})
 	c.rawFirstOnce = sync.Once{}
-	c.gov = newDialGovernor(!allEndpointsLoopback(c.endpoints))
+	c.gov.reset()
+	c.gov.setEnabled(!allEndpointsLoopback(c.endpoints))
 	c.controlFlow = make(chan struct{}, 100)
 	c.rawSwapMu.Lock()
 	c.rawSwappers = nil

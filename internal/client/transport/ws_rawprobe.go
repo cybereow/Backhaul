@@ -158,7 +158,7 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 	ep := c.endpoints[idx]
 	releaseGov := func() {}
 	isProbe := false
-	if c.gov != nil && c.gov.enabled {
+	if c.gov.isEnabled() {
 		var ok bool
 		releaseGov, isProbe, ok = c.gov.acquire(ctx, dialKindProbe, handlers.RawProbeTimeout)
 		if !ok {
@@ -172,14 +172,14 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 			c.gov.cancelProbe(isProbe)
 			return fmt.Errorf("%w: %v", errRawProbeUnsupported, err)
 		}
-		if ctx.Err() == nil && c.gov != nil && c.gov.enabled {
+		if ctx.Err() == nil && c.gov.isEnabled() {
 			c.gov.onFailure(time.Now(), err)
 		} else {
 			c.gov.cancelProbe(isProbe)
 		}
 		return err
 	}
-	if c.gov != nil && c.gov.enabled {
+	if c.gov.isEnabled() {
 		c.gov.onSuccess(time.Now())
 	} else {
 		c.gov.cancelProbe(isProbe)

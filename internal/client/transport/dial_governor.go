@@ -37,7 +37,7 @@ const (
 // epoch, concurrency drops to 1, rate halves, and only a single probe is
 // allowed through until recovery succeeds.
 type dialGovernor struct {
-	enabled     bool
+	enabled     atomic.Bool
 	controlDown atomic.Bool
 
 	mu           sync.Mutex
@@ -53,12 +53,27 @@ type dialGovernor struct {
 }
 
 func newDialGovernor(enabled bool) *dialGovernor {
-	return &dialGovernor{
-		enabled: enabled,
-		cwnd:    govInitCwnd,
-		rate:    govInitRate,
-		wake:    make(chan struct{}),
+	g := &dialGovernor{
+		cwnd: govInitCwnd,
+		rate: govInitRate,
+		wake: make(chan struct{}),
 	}
+	g.enabled.Store(enabled)
+	return g
+}
+
+func (g *dialGovernor) isEnabled() bool {
+	return g != nil && g.enabled.Load()
+}
+
+func (g *dialGovernor) setEnabled(v bool) {
+	if g == nil {
+		return
+	}
+	g.enabled.Store(v)
+	g.mu.Lock()
+	g.notifyLocked()
+	g.mu.Unlock()
 }
 
 func (g *dialGovernor) notifyLocked() {
@@ -96,7 +111,7 @@ func (g *dialGovernor) reset() {
 }
 
 func (g *dialGovernor) failing() bool {
-	if g == nil || !g.enabled {
+	if !g.isEnabled() {
 		return false
 	}
 	g.mu.Lock()
@@ -111,7 +126,7 @@ func (g *dialGovernor) canStartTunnel(now time.Time) bool {
 	if g.controlDown.Load() {
 		return false
 	}
-	if !g.enabled {
+	if !g.isEnabled() {
 		return true
 	}
 	g.mu.Lock()
@@ -148,7 +163,7 @@ func (g *dialGovernor) cancelProbe(isProbe bool) {
 }
 
 func (g *dialGovernor) onSuccess(now time.Time) {
-	if g == nil || !g.enabled {
+	if !g.isEnabled() {
 		return
 	}
 	g.mu.Lock()
@@ -185,7 +200,7 @@ func isRateOrTimeoutErr(err error) bool {
 }
 
 func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
-	if g == nil || !g.enabled {
+	if !g.isEnabled() {
 		return 0
 	}
 	g.mu.Lock()
@@ -232,7 +247,7 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 }
 
 func (g *dialGovernor) retryWait(base time.Duration, now time.Time) time.Duration {
-	if g == nil || !g.enabled {
+	if !g.isEnabled() {
 		return base
 	}
 	g.mu.Lock()
@@ -248,7 +263,7 @@ func (g *dialGovernor) acquire(ctx context.Context, kind dialKind, maxWait time.
 	if kind != dialKindControl && g != nil && g.controlDown.Load() {
 		return nil, false, false
 	}
-	if g == nil || !g.enabled {
+	if !g.isEnabled() {
 		return func() {}, false, true
 	}
 

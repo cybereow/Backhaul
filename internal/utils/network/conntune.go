@@ -22,6 +22,32 @@ func TuneConnForce(conn net.Conn, rcvBuf, sndBuf int, nodelay bool, keepAlive ti
 	tuneConn(conn, rcvBuf, sndBuf, nodelay, keepAlive, true)
 }
 
+// SetWindowClamp caps the TCP advertised receive window via TCP_WINDOW_CLAMP
+// without disabling Linux TCP autotuning or requiring CAP_NET_ADMIN.
+func SetWindowClamp(conn net.Conn, maxWindow int) {
+	if maxWindow <= 0 {
+		return
+	}
+	for {
+		w, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			break
+		}
+		conn = w.NetConn()
+	}
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		_ = setWindowClamp(int(fd), maxWindow)
+	})
+}
+
 func tuneConn(conn net.Conn, rcvBuf, sndBuf int, nodelay bool, keepAlive time.Duration, forceOnly bool) {
 	for {
 		w, ok := conn.(interface{ NetConn() net.Conn })

@@ -424,19 +424,13 @@ func (s *WsTransport) tunnelListener() {
 	// every probe that reached the listener.
 	expectedAuth := "Bearer " + s.config.Token
 
-	// When running inside a memory-limited container, cap per-socket kernel
-	// buffers to a share of the cgroup memory limit so TCP autotuning across
-	// dozens of concurrent flows cannot balloon sk_buff memory past the pod
-	// limit and trigger an OOMKill.
+	// When running inside a memory-limited container, clamp each socket's TCP
+	// advertised receive window to a share of the cgroup memory limit. Unlike
+	// SO_RCVBUF, TCP_WINDOW_CLAMP works without CAP_NET_ADMIN and keeps Linux
+	// TCP autotuning active while bounding sk_buff memory to prevent OOMKill.
 	bufCap := proclimits.SocketBufferCap()
 	if bufCap > 0 {
-		s.logger.Infof("container memory limit detected: capping ws socket buffers to %d KB each way", bufCap>>10)
-	}
-	capBuf := func(v int) int {
-		if v <= 0 || v > bufCap {
-			return bufCap
-		}
-		return v
+		s.logger.Infof("container memory limit detected: clamping ws TCP receive window to %d KB (preserving autotuning)", bufCap>>10)
 	}
 
 	// Non-tunnel requests go to the decoy `fallback` when one is configured. With
@@ -448,11 +442,10 @@ func (s *WsTransport) tunnelListener() {
 			localCh, reqCh := s.localChannel, s.reqNewConnChan
 			fallback = newBindForwardProxy(port, func(conn net.Conn, remoteAddr string) bool {
 				// The socket did not come from a port listener, so give it the
-				// options a mapped port's sockets get (capped in memory-limited pods).
+				// options a mapped port's sockets get.
+				network.TuneUserConn(conn, 0, 0, s.config.Nodelay, s.config.KeepAlive)
 				if bufCap > 0 {
-					network.TuneUserConn(conn, bufCap, bufCap, s.config.Nodelay, s.config.KeepAlive)
-				} else {
-					network.TuneUserConn(conn, 0, 0, s.config.Nodelay, s.config.KeepAlive)
+					network.SetWindowClamp(conn, bufCap)
 				}
 				if g.ctx.Err() != nil {
 					return false
@@ -520,10 +513,9 @@ func (s *WsTransport) tunnelListener() {
 				s.logger.Errorf("failed to upgrade connection from %s: %v", r.RemoteAddr, err)
 				return
 			}
+			network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
 			if bufCap > 0 {
-				network.TuneUserConn(netConn, capBuf(s.config.SO_RCVBUF), capBuf(s.config.SO_SNDBUF), s.config.Nodelay, s.config.KeepAlive)
-			} else {
-				network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
+				network.SetWindowClamp(netConn, bufCap)
 			}
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
 

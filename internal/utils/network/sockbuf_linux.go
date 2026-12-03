@@ -53,3 +53,10 @@ func setRecvBufForce(fd int, size int) error {
 func setSendBufForce(fd int, size int) error {
 	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, size)
 }
+
+// setWindowClamp caps the TCP advertised receive window via TCP_WINDOW_CLAMP.
+// Unlike SO_RCVBUF, it works without CAP_NET_ADMIN (not clamped to rmem_max)
+// and keeps Linux TCP autotuning active up to size bytes.
+func setWindowClamp(fd int, size int) error {
+	return unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, size)
+}

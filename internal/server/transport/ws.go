@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"net"
 	"net/http"
 	"runtime"
@@ -63,8 +64,10 @@ type WsTransport struct {
 	rawFlows, framedFlows atomic.Int64
 	// flows holds the raw flows that can be moved, by id. moves counts completed
 	// moves, for diagnostics and tests.
-	flows sync.Map
-	moves atomic.Int64
+	flows      sync.Map
+	moves      atomic.Int64
+	retireMu   sync.Mutex
+	lastRetire time.Time
 }
 
 type WsConfig struct {
@@ -1108,6 +1111,29 @@ const rotateReplaceWait = 5 * time.Second
 // for the final close, never while waiting, so a flow arriving meanwhile is not
 // held up; once it holds the lock the keepAlive can never touch the connection.
 func (s *WsTransport) retireIdleTunnel(ctx context.Context, tunnelCh chan TunnelChannel, reqCh chan struct{}, conn *TunnelChannel) bool {
+	// Pace idle connection retirements so a pool opened together never retires
+	// in lockstep and triggers a replacement dial burst on the client.
+	for {
+		s.retireMu.Lock()
+		wait := time.Until(s.lastRetire.Add(time.Second))
+		if wait <= 0 {
+			s.lastRetire = time.Now()
+			s.retireMu.Unlock()
+			break
+		}
+		s.retireMu.Unlock()
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-conn.ping:
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+	}
+
 	before := len(tunnelCh)
 	select {
 	case reqCh <- struct{}{}:
@@ -1161,7 +1187,10 @@ func (s *WsTransport) keepAlive(conn *TunnelChannel) {
 	// times out. A nil channel (rotation disabled) blocks forever in the select.
 	var rotate <-chan time.Time
 	if s.config.MaxConnAge > 0 {
-		rotateTimer := time.NewTimer(rotateAge(s.config.MaxConnAge))
+		// Spread idle retirement uniformly across [0.55, 0.90] * MaxConnAge so
+		// connections opened together do not all retire in lockstep.
+		frac := 0.55 + rand.Float64()*0.35
+		rotateTimer := time.NewTimer(time.Duration(float64(s.config.MaxConnAge) * frac))
 		defer rotateTimer.Stop()
 		rotate = rotateTimer.C
 	}

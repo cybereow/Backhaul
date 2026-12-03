@@ -10,7 +10,7 @@ import (
 )
 
 func TestDialGovernorControlDownBlocksTunnelsAndProbes(t *testing.T) {
-	g := newDialGovernor(true, 8, 2)
+	g := newDialGovernor(true, 8, 2, 0)
 	g.setControlDown(true)
 
 	if g.canStartTunnel(time.Now()) {
@@ -35,45 +35,65 @@ func TestDialGovernorControlDownBlocksTunnelsAndProbes(t *testing.T) {
 	}
 }
 
-func TestDialGovernorSlowStartSsthreshAndEarlyRTTCongestion(t *testing.T) {
-	g := newDialGovernor(true, 8, 2)
+func TestDialGovernorAutoCliffSafeBoundsAndExplicitMaxDialRate(t *testing.T) {
+	// Auto mode: 1 endpoint -> browser-safe maxCwnd <= 4, maxRate <= 6.0 dials/sec
+	g1 := newDialGovernor(true, 16, 1, 0)
+	if g1.maxCwnd > 4 || g1.maxRate > 6.0 {
+		t.Fatalf("1-endpoint auto bounds too high: maxCwnd=%v maxRate=%v", g1.maxCwnd, g1.maxRate)
+	}
+	for i := 0; i < 20; i++ {
+		g1.onSuccess(time.Now(), 50*time.Millisecond)
+	}
+	if g1.cwnd > g1.maxCwnd || g1.currentRate > g1.maxRate {
+		t.Fatalf("cwnd/rate exceeded auto bounds: cwnd=%v rate=%v", g1.cwnd, g1.currentRate)
+	}
+
+	// Explicit max_dial_rate overrides auto ceiling
+	g2 := newDialGovernor(true, 16, 1, 12.0)
+	if g2.maxRate != 12.0 || g2.maxCwnd != 12.0 {
+		t.Fatalf("explicit max_dial_rate=12 bounds: maxCwnd=%v maxRate=%v", g2.maxCwnd, g2.maxRate)
+	}
+}
+
+func TestDialGovernorEarlyRTTCongestionAndCliffLowering(t *testing.T) {
+	g := newDialGovernor(true, 8, 2, 0)
 	now := time.Now()
 
-	// Slow-Start grows cwnd by +1 per healthy dial up to maxCwnd (idleCeiling(8,0)=32).
 	for i := 0; i < 6; i++ {
 		g.onSuccess(now, 80*time.Millisecond)
 	}
 	g.mu.Lock()
-	if g.cwnd != 8.0 {
-		t.Fatalf("cwnd after 6 slow-start successes = %v, want 8.0", g.cwnd)
+	if g.cwnd != 4.0 {
+		t.Fatalf("cwnd = %v, want 4.0 (2-endpoint auto ceiling)", g.cwnd)
 	}
 	g.mu.Unlock()
 
-	// Early RTT inflation (> 2.5*80ms and > +150ms -> 350ms) should cut cwnd & set ssthresh before any error.
+	// Early RTT inflation (> 2.5*80ms and > +150ms -> 350ms) cuts cwnd & sets ssthresh.
 	g.onSuccess(now.Add(time.Second), 350*time.Millisecond)
 	g.mu.Lock()
-	if g.cwnd != 6.0 || g.ssthresh != 6.0 {
-		t.Fatalf("after early RTT spike: cwnd=%v ssthresh=%v, want 6.0/6.0", g.cwnd, g.ssthresh)
+	if g.cwnd != 3.0 || g.ssthresh != 3.0 {
+		t.Fatalf("after early RTT spike: cwnd=%v ssthresh=%v, want 3.0/3.0", g.cwnd, g.ssthresh)
 	}
 	g.mu.Unlock()
 
-	// Above ssthresh, growth switches to Congestion Avoidance (+1/cwnd per success, much slower than +1).
-	g.onSuccess(now.Add(2*time.Second), 80*time.Millisecond)
+	// Failure lowers maxRate ceiling so it does not walk back off the same cliff.
+	prevMaxRate := g.maxRate
+	err502 := &network.DialHTTPError{StatusCode: 502, Err: errors.New("unexpected HTTP response status: 502")}
+	g.onFailure(now.Add(2*time.Second), err502)
 	g.mu.Lock()
-	if g.cwnd <= 6.0 || g.cwnd >= 6.5 {
-		t.Fatalf("expected congestion avoidance fractional growth above ssthresh, got cwnd=%v", g.cwnd)
+	if g.maxRate >= prevMaxRate {
+		t.Fatalf("expected maxRate to lower after failure: got %v, prev %v", g.maxRate, prevMaxRate)
 	}
 	g.mu.Unlock()
 }
 
 func TestDialGovernorDeduplicatesFailuresHonorsRetryAfterAndSingleProbes(t *testing.T) {
-	g := newDialGovernor(true, 8, 2)
+	g := newDialGovernor(true, 8, 2, 0)
 	now := time.Now()
 	for i := 0; i < 4; i++ {
 		g.onSuccess(now, 50*time.Millisecond)
 	}
 
-	// Simultaneous 502 failures within <1s count as 1 failure epoch and remember ssthresh.
 	err502 := &network.DialHTTPError{StatusCode: 502, Err: errors.New("unexpected HTTP response status: 502")}
 	g.onFailure(now, err502)
 	g.onFailure(now.Add(100*time.Millisecond), err502)
@@ -83,8 +103,8 @@ func TestDialGovernorDeduplicatesFailuresHonorsRetryAfterAndSingleProbes(t *test
 	if g.failures != 1 {
 		t.Fatalf("failures = %d, want 1 (deduplicated)", g.failures)
 	}
-	if g.cwnd != 1.0 || g.ssthresh != 3.0 {
-		t.Fatalf("cwnd=%v ssthresh=%v, want 1.0/3.0", g.cwnd, g.ssthresh)
+	if g.cwnd != 1.0 {
+		t.Fatalf("cwnd=%v, want 1.0", g.cwnd)
 	}
 	g.backoffUntil = time.Now().Add(-time.Millisecond)
 	g.mu.Unlock()
@@ -102,7 +122,6 @@ func TestDialGovernorDeduplicatesFailuresHonorsRetryAfterAndSingleProbes(t *test
 		t.Fatal("expected failing()=false after probe success")
 	}
 
-	// Explicit Retry-After header must be honored directly.
 	err429 := &network.DialHTTPError{StatusCode: 429, RetryAfter: 12 * time.Second, Err: errors.New("unexpected HTTP response status: 429")}
 	wait := g.onFailure(time.Now().Add(2*time.Second), err429)
 	if wait < 11900*time.Millisecond {

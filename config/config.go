@@ -76,6 +76,7 @@ type ClientConfig struct {
 	Token                string        `toml:"token"`
 	ConnectionPool       int           `toml:"connection_pool"`
 	ConnectionPoolMax    int           `toml:"connection_pool_max"` // ws/wss client: ceiling on idle plus in-flight tunnel connections (connections serving a flow do not count). 0 = 4 x connection_pool, at least connection_pool + 16. Bounds a pile-up of unused connections (and the burst of handshakes that comes with it) when the server is not handing them out.
+	MaxDialRate          float64       `toml:"max_dial_rate"`       // ws/wss client: max outbound tunnel handshakes per second (0 = auto browser-safe ceiling derived from endpoints).
 	RetryInterval        int           `toml:"retry_interval"`
 	Nodelay              bool          `toml:"nodelay"`
 	Keepalive            int           `toml:"keepalive_period"`

@@ -85,7 +85,8 @@ type WsConfig struct {
 	RetryInterval time.Duration
 	DialTimeOut   time.Duration
 	ConnPoolSize  int
-	ConnPoolMax   int // ceiling on idle + in-flight tunnel connections; 0 = derived from ConnPoolSize (see idleCeiling)
+	ConnPoolMax   int     // ceiling on idle + in-flight tunnel connections; 0 = derived from ConnPoolSize (see idleCeiling)
+	MaxDialRate   float64 // max outbound tunnel handshakes/sec (0 = auto browser-safe ceiling)
 	// RawProbeInterval is how often the client shows the server that raw flows
 	// get through the path (0 = every minute, negative = never). See rawProbeLoop.
 	RawProbeInterval time.Duration
@@ -141,7 +142,7 @@ func NewWSClient(parentCtx context.Context, config *WsConfig, logger *logrus.Log
 	client.endpoints = buildEndpoints(config.RemoteAddrs, config.EdgeIPs, config.RemoteAddr, config.EdgeIP)
 	client.rawOKAt = make([]atomic.Int64, len(client.endpoints))
 	client.rawFirst = make(chan struct{})
-	client.gov = newDialGovernor(!allEndpointsLoopback(client.endpoints), config.ConnPoolSize, len(client.endpoints))
+	client.gov = newDialGovernor(!allEndpointsLoopback(client.endpoints), config.ConnPoolSize, len(client.endpoints), config.MaxDialRate)
 
 	return client
 }
@@ -234,7 +235,7 @@ func (c *WsTransport) Restart() {
 	}
 	c.rawFirst = make(chan struct{})
 	c.rawFirstOnce = sync.Once{}
-	c.gov.configure(!allEndpointsLoopback(c.endpoints), c.config.ConnPoolSize, len(c.endpoints))
+	c.gov.configure(!allEndpointsLoopback(c.endpoints), c.config.ConnPoolSize, len(c.endpoints), c.config.MaxDialRate)
 	c.controlFlow = make(chan struct{}, 100)
 	c.rawSwapMu.Lock()
 	c.rawSwappers = nil

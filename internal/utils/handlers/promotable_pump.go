@@ -881,7 +881,7 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 							p.Abort()
 							return
 						}
-						if werr == nil && p.rawOffload && !p.rawOffloaded.Load() {
+						if werr == nil && p.rawOffload {
 							now := time.Now()
 							if winStart.IsZero() || now.Sub(winStart) > rawOffloadWindow {
 								winStart = now

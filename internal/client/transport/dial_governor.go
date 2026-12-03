@@ -18,13 +18,13 @@ const (
 )
 
 const (
-	govInitCwnd = 2.0
+	govInitCwnd = 4.0
 	govMinCwnd  = 1.0
-	govMaxCwnd  = 4.0
+	govMaxCwnd  = 6.0
 
-	govInitRate = 3.0 // dials/sec
+	govInitRate = 6.0 // dials/sec
 	govMinRate  = 0.5
-	govMaxRate  = 8.0
+	govMaxRate  = 10.0
 
 	govCwndStep = 0.25
 	govRateStep = 0.25

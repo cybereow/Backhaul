@@ -48,7 +48,7 @@ func (c *WsTransport) rawProbeLoop() {
 			return
 		case <-time.After(wait):
 		}
-		if !firstRound && (!c.backoff.ready(time.Now()) || c.backoff.failing()) {
+		if !firstRound && (!c.gov.canStartTunnel(time.Now()) || c.gov.failing()) {
 			wait = min(interval, 15*time.Second)
 			continue
 		}
@@ -156,33 +156,33 @@ var errRawProbeUnsupported = errors.New("raw probe not supported by the server")
 // capabilities after it.
 func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 	ep := c.endpoints[idx]
-	releasePacer := func() {}
+	releaseGov := func() {}
 	isProbe := false
-	if c.pacer != nil && c.pacer.enabled {
+	if c.gov != nil && c.gov.enabled {
 		var ok bool
-		releasePacer, isProbe, ok = c.pacer.acquire(ctx, &c.backoff, handlers.RawProbeTimeout)
+		releaseGov, isProbe, ok = c.gov.acquire(ctx, dialKindProbe, handlers.RawProbeTimeout)
 		if !ok {
 			return errors.New("raw probe skipped during dial backoff/pacing")
 		}
 	}
 	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
-	releasePacer()
+	releaseGov()
 	if err != nil {
 		if strings.Contains(err.Error(), "unexpected HTTP response status") {
-			c.backoff.cancelProbe(isProbe)
+			c.gov.cancelProbe(isProbe)
 			return fmt.Errorf("%w: %v", errRawProbeUnsupported, err)
 		}
-		if ctx.Err() == nil && c.pacer != nil && c.pacer.enabled {
-			c.backoff.onFailure(time.Now())
+		if ctx.Err() == nil && c.gov != nil && c.gov.enabled {
+			c.gov.onFailure(time.Now(), err)
 		} else {
-			c.backoff.cancelProbe(isProbe)
+			c.gov.cancelProbe(isProbe)
 		}
 		return err
 	}
-	if c.pacer != nil && c.pacer.enabled {
-		c.backoff.onSuccessAt(time.Now())
+	if c.gov != nil && c.gov.enabled {
+		c.gov.onSuccess(time.Now())
 	} else {
-		c.backoff.cancelProbe(isProbe)
+		c.gov.cancelProbe(isProbe)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(handlers.RawProbeTimeout))

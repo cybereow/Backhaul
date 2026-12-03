@@ -141,12 +141,14 @@ func Run(configPath string, ctx context.Context) {
 
 	logger.Infof("%s", buildDescription())
 
-	// Size the Go runtime by the container only when opted in via auto_limit = true
-	// (or BACKHAUL_AUTO_LIMIT=1). Even without auto_limit, cap DefaultReplayBudget
-	// to the container cgroup memory limit so a 200 MB pod never OOM-kills.
+	// Size the Go runtime by the container whenever cgroup limits are present
+	// (or explicitly opted in via auto_limit = true / BACKHAUL_AUTO_LIMIT=1).
+	// On bare-metal hosts without cgroup limits, Apply is a no-op; on small pods
+	// (e.g. 0.1 vCPU / 200 MB), this prevents Go from burning CFS quota across
+	// multiple threads and sets GOMEMLIMIT + replay/grant budgets automatically.
 	limits := proclimits.Read()
 	autoLimit := cfg.Server.AutoLimit || cfg.Client.AutoLimit || os.Getenv("BACKHAUL_AUTO_LIMIT") == "1"
-	if autoLimit {
+	if autoLimit || limits.CPUs > 0 || limits.Memory > 0 {
 		procs, heap := proclimits.Apply(limits)
 		if limits.CPUs > 0 || limits.Memory > 0 {
 			logger.Infof("container limits: %.2f CPU core(s), %d MB memory (0 = none); the machine has %d core(s)", limits.CPUs, limits.Memory>>20, runtime.NumCPU())
@@ -168,11 +170,6 @@ func Run(configPath string, ctx context.Context) {
 		if hl := proclimits.HeapLimit(); hl > 0 {
 			smux.SetGlobalGrantBudget(hl / 4)
 			logger.Infof("receive windows of all streams together are held to %d MB to fit the heap limit", (hl/4)>>20)
-		}
-	} else if limits.Memory > 0 {
-		if total := handlers.ReplayBudgetFor(limits.Memory * 3 / 4); total < handlers.ReplayBudgetTotal {
-			handlers.DefaultReplayBudget.SetTotal(total)
-			logger.Infof("replay buffers of all flows are held to %d MB to fit container memory (%d MB)", total>>20, limits.Memory>>20)
 		}
 	}
 	if v := os.Getenv("BACKHAUL_REPLAY_MB"); v != "" {

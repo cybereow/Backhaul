@@ -377,7 +377,7 @@ func (p *PumpSwapper) Swappable() bool {
 	return !p.aborted && !p.suspended && !p.freezeReq && !p.rawOffloaded.Load() && !(p.upEnded && p.dlEnded)
 }
 
-// EnableRawSpliceOffload allows a bulk RAW3 flow (>= 512 KiB within 128 ms) to
+// EnableRawSpliceOffload allows a bulk RAW3 flow (>= 1 MiB within 500 ms) to
 // switch in-place via hcRawSwitch to unframed kernel splice(2). Must be called
 // before Start.
 func (p *PumpSwapper) EnableRawSpliceOffload() {
@@ -772,8 +772,8 @@ func readBufFor(dst net.Conn, full []byte) []byte {
 }
 
 const (
-	rawOffloadBytes  = 512 << 10
-	rawOffloadWindow = 128 * time.Millisecond
+	rawOffloadBytes  = 1 << 20
+	rawOffloadWindow = 500 * time.Millisecond
 )
 
 func (p *PumpSwapper) spliceRemainder(dst, src net.Conn, pre []byte, counter *atomic.Uint64, usage *web.Usage, remotePort int, sniffer bool) bool {

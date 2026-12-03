@@ -41,6 +41,7 @@ type dialGovernor struct {
 	maxCwnd      float64
 	cwnd         float64
 	ssthresh     float64
+	initRate     float64
 	currentRate  float64
 	maxRate      float64
 	srtt         time.Duration
@@ -76,6 +77,7 @@ func newDialGovernor(enabled bool, poolSize, numEndpoints int, maxDialRate float
 		initCwnd:    initCwnd,
 		maxCwnd:     maxCwnd,
 		cwnd:        initCwnd,
+		initRate:    initRate,
 		currentRate: initRate,
 		maxRate:     maxRate,
 		wake:        make(chan struct{}),
@@ -110,6 +112,7 @@ func (g *dialGovernor) configure(enabled bool, poolSize, numEndpoints int, maxDi
 	g.maxCwnd = maxCwnd
 	g.cwnd = initCwnd
 	g.ssthresh = 0
+	g.initRate = initRate
 	g.currentRate = initRate
 	g.maxRate = maxRate
 	g.srtt = 0
@@ -252,11 +255,14 @@ func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
 	g.backoffUntil = time.Time{}
 
 	// Early congestion signal: handshake RTT spiked well above baseline.
-	if dialDur > 0 && g.minDialRTT > 0 && dialDur > g.minDialRTT*5/2 && dialDur-g.minDialRTT > 150*time.Millisecond && g.cwnd > 1.0 {
-		next := max(1.0, g.cwnd*0.75)
+	// Only react to severe spikes (> 4x baseline and > +500ms) and never crush
+	// currentRate below half of initRate on a *successful* dial, so loaded
+	// latency on CPU-throttled pods does not starve subsequent flows.
+	if dialDur > 0 && g.minDialRTT > 0 && dialDur > g.minDialRTT*4 && dialDur-g.minDialRTT > 500*time.Millisecond && g.cwnd > 1.0 {
+		next := max(min(g.initCwnd, 2.0), g.cwnd*0.75)
 		g.ssthresh = next
 		g.cwnd = next
-		g.currentRate = max(0.5, g.currentRate*0.75)
+		g.currentRate = max(g.initRate*0.5, g.currentRate*0.85)
 		g.notifyLocked()
 		return
 	}

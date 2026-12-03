@@ -68,11 +68,25 @@ func TestDialGovernorEarlyRTTCongestionAndCliffLowering(t *testing.T) {
 	}
 	g.mu.Unlock()
 
-	// Early RTT inflation (> 2.5*80ms and > +150ms -> 350ms) cuts cwnd & sets ssthresh.
-	g.onSuccess(now.Add(time.Second), 350*time.Millisecond)
+	// Moderate loaded-latency RTT (e.g. 350ms vs 80ms) must NOT trigger cwnd/rate reduction.
+	g.onSuccess(now.Add(500*time.Millisecond), 350*time.Millisecond)
 	g.mu.Lock()
-	if g.cwnd != 3.0 || g.ssthresh != 3.0 {
-		t.Fatalf("after early RTT spike: cwnd=%v ssthresh=%v, want 3.0/3.0", g.cwnd, g.ssthresh)
+	if g.cwnd != 4.0 {
+		t.Fatalf("moderate loaded RTT should not cut cwnd: got %v, want 4.0", g.cwnd)
+	}
+	g.mu.Unlock()
+
+	// Severe RTT inflation (> 4*80ms and > +500ms -> 700ms) gently cuts cwnd & sets ssthresh,
+	// and never crushes currentRate below half of initRate even across repeated spikes.
+	for i := 0; i < 10; i++ {
+		g.onSuccess(now.Add(time.Duration(i+1)*time.Second), 700*time.Millisecond)
+	}
+	g.mu.Lock()
+	if g.cwnd > 3.0 || g.cwnd < 2.0 || g.ssthresh != g.cwnd {
+		t.Fatalf("after severe RTT spike: cwnd=%v ssthresh=%v, want in [2.0, 3.0] and equal", g.cwnd, g.ssthresh)
+	}
+	if g.currentRate < g.initRate*0.5 {
+		t.Fatalf("currentRate=%v dropped below initRate*0.5 (%v) on successful dials", g.currentRate, g.initRate*0.5)
 	}
 	g.mu.Unlock()
 

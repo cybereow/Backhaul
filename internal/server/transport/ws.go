@@ -18,6 +18,7 @@ import (
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/handlers"
 	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/musix/backhaul/internal/utils/proclimits"
 	"github.com/musix/backhaul/internal/web"
 
 	"github.com/sirupsen/logrus"
@@ -423,6 +424,21 @@ func (s *WsTransport) tunnelListener() {
 	// every probe that reached the listener.
 	expectedAuth := "Bearer " + s.config.Token
 
+	// When running inside a memory-limited container, cap per-socket kernel
+	// buffers to a share of the cgroup memory limit so TCP autotuning across
+	// dozens of concurrent flows cannot balloon sk_buff memory past the pod
+	// limit and trigger an OOMKill.
+	bufCap := proclimits.SocketBufferCap()
+	if bufCap > 0 {
+		s.logger.Infof("container memory limit detected: capping ws socket buffers to %d KB each way", bufCap>>10)
+	}
+	capBuf := func(v int) int {
+		if v <= 0 || v > bufCap {
+			return bufCap
+		}
+		return v
+	}
+
 	// Non-tunnel requests go to the decoy `fallback` when one is configured. With
 	// neither `ports` nor `fallback`, they are carried through the tunnel to the
 	// same port on the client instead (see bindForwardPort).
@@ -432,8 +448,12 @@ func (s *WsTransport) tunnelListener() {
 			localCh, reqCh := s.localChannel, s.reqNewConnChan
 			fallback = newBindForwardProxy(port, func(conn net.Conn, remoteAddr string) bool {
 				// The socket did not come from a port listener, so give it the
-				// options a mapped port's sockets get.
-				network.TuneUserConn(conn, 0, 0, s.config.Nodelay, s.config.KeepAlive)
+				// options a mapped port's sockets get (capped in memory-limited pods).
+				if bufCap > 0 {
+					network.TuneUserConn(conn, bufCap, bufCap, s.config.Nodelay, s.config.KeepAlive)
+				} else {
+					network.TuneUserConn(conn, 0, 0, s.config.Nodelay, s.config.KeepAlive)
+				}
 				if g.ctx.Err() != nil {
 					return false
 				}
@@ -500,7 +520,11 @@ func (s *WsTransport) tunnelListener() {
 				s.logger.Errorf("failed to upgrade connection from %s: %v", r.RemoteAddr, err)
 				return
 			}
-			network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
+			if bufCap > 0 {
+				network.TuneUserConn(netConn, capBuf(s.config.SO_RCVBUF), capBuf(s.config.SO_SNDBUF), s.config.Nodelay, s.config.KeepAlive)
+			} else {
+				network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
+			}
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
 
 			if r.URL.Path == channelPath {

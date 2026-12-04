@@ -930,18 +930,16 @@ func (c *WsTransport) tunnelDialer() {
 }
 
 func localBufSizes(remoteAddr string, raw bool) (recvBuf, sendBuf int) {
+	if raw {
+		return 0, 0
+	}
 	isLoopback := strings.HasPrefix(remoteAddr, "127.0.0.1:") ||
 		strings.HasPrefix(remoteAddr, "localhost:") ||
 		strings.HasPrefix(remoteAddr, "[::1]:")
 	if !isLoopback {
 		return 0, 0
 	}
-	if !raw {
-		return 32 * 1024, 32 * 1024
-	}
-	// 128 KB (2x Linux 64 KB loopback MTU) avoids persist-timer stalls under
-	// splice while preventing 256 MB rmem_max/wmem_max bufferbloat.
-	return 128 * 1024, 128 * 1024
+	return 32 * 1024, 32 * 1024
 }
 
 func (c *WsTransport) localDialer(tunnelCon *network.WebSocketConn, remoteAddr string, port int, raw bool, flowID string) {

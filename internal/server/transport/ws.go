@@ -344,6 +344,7 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 	// Reader: a worker of the generation, so Restart waits for it; the generation
 	// closing the socket is what wakes its read.
 	g.start(func() {
+		defer close(messageChan)
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
@@ -380,6 +381,10 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 			err := utils.WriteControlSignal(conn, utils.SG_Chan)
 			if err != nil {
 				s.logger.Error("failed to send request new connection signal. ", err)
+				select {
+				case reqNewConn <- struct{}{}:
+				default:
+				}
 				go s.onControlLost(g, conn)
 				return
 			}
@@ -396,7 +401,7 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 
 		case msg, ok := <-messageChan:
 			if !ok {
-				s.logger.Error("channel closed, likely due to an error in WebSocket read")
+				s.logger.Debug("control channel reader ended, exiting channelHandler")
 				return
 			}
 			switch msg {
@@ -420,8 +425,9 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 
 // socketMemoryBudget computes dynamic per-socket TCP receive window clamp and
 // send-queue low-water mark directly from live cgroup memory headroom and active
-// socket count, avoiding static ratios that either starve low-concurrency flows
-// or allow high-concurrency bursts to OOMKill.
+// socket count. When memory usage is under half of the container limit (no
+// memory pressure), sendLowat stays 0 so lingering idle flows never starve
+// splice(2); under actual memory pressure both directions tighten proportionally.
 func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sendLowat int) {
 	if memLimit <= 0 {
 		return 0, 0
@@ -431,18 +437,24 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 		avail = 0
 	}
 	sockets := max(2, liveSockets)
-	perDir := avail / int64(sockets) / 2
 	const tcpMinWindow = 64 << 10 // Linux TCP minimum viable window floor
-	if perDir < tcpMinWindow {
-		perDir = tcpMinWindow
+	clampVal := func(v int64) int {
+		if v < tcpMinWindow {
+			v = tcpMinWindow
+		}
+		if maxCap := memLimit / 2; v > maxCap {
+			v = maxCap
+		}
+		if v > math.MaxInt32 {
+			v = math.MaxInt32
+		}
+		return int(v)
 	}
-	if maxCap := memLimit / 2; perDir > maxCap {
-		perDir = maxCap
+	if memUsed <= memLimit/2 {
+		return clampVal(avail / int64(sockets)), 0
 	}
-	if perDir > math.MaxInt32 {
-		perDir = math.MaxInt32
-	}
-	return int(perDir), int(perDir)
+	perDir := clampVal(avail / int64(sockets) / 2)
+	return perDir, perDir
 }
 
 func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {

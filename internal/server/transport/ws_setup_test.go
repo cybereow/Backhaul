@@ -430,19 +430,56 @@ func TestSocketMemoryBudget(t *testing.T) {
 		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
 	}
 	const podLimit = 200 << 20
-	// Low usage / few sockets: wide-open (> 4 MB)
-	rLow, sLow := socketMemoryBudget(podLimit, 25<<20, 18)
-	if rLow <= 4<<20 || sLow <= 4<<20 {
-		t.Fatalf("low usage/concurrency budget too small: r=%d s=%d, want > 4 MiB", rLow, sLow)
+	// Low memory usage (<= 50% of limit), even with many idle flows: sendLowat stays 0
+	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 100)
+	if sLow != 0 || rLow <= 1<<20 {
+		t.Fatalf("low-pressure budget = (%d, %d), want r > 1 MiB and s == 0", rLow, sLow)
 	}
-	// High usage / many sockets: tight (< 512 KB)
+	// High memory usage (> 50% of limit) + many sockets: both directions tighten (< 512 KB)
 	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
-	if rHigh >= 512<<10 || sHigh >= 512<<10 || rHigh < 64<<10 {
-		t.Fatalf("high usage/concurrency budget out of range: r=%d s=%d", rHigh, sHigh)
+	if rHigh >= 512<<10 || sHigh >= 512<<10 || rHigh < 64<<10 || sHigh != rHigh {
+		t.Fatalf("high-pressure budget out of range: r=%d s=%d", rHigh, sHigh)
 	}
 	// Exhausted memory: clamped to 64 KiB TCP minimum window floor
 	rMin, sMin := socketMemoryBudget(podLimit, podLimit+10<<20, 50)
 	if rMin != 64<<10 || sMin != 64<<10 {
 		t.Fatalf("exhausted memory budget = (%d, %d), want (65536, 65536)", rMin, sMin)
+	}
+}
+
+func TestChannelHandlerExitsOnReadEOF(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	s.parentctx = s.ctx
+	s.gen = newWsGeneration(s.ctx)
+	s.config.Heartbeat = 5 * time.Second
+	s.reqNewConnChan = make(chan struct{}, 4)
+
+	clientConn, serverConn := makeWsConnPair(t)
+	s.controlMu.Lock()
+	s.controlChannel = serverConn
+	s.controlMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.channelHandler(s.gen, serverConn)
+	}()
+
+	// Close the client side: channelHandler must exit promptly instead of
+	// staying alive as a zombie reading from reqNewConnChan.
+	_ = clientConn.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("channelHandler did not exit after control channel EOF")
+	}
+
+	// Verify a subsequent reqNewConnChan signal is not stolen.
+	s.reqNewConnChan <- struct{}{}
+	select {
+	case <-s.reqNewConnChan:
+	default:
+		t.Fatal("reqNewConnChan signal was unexpectedly consumed")
 	}
 }

@@ -99,6 +99,18 @@ func Read() (l Limits) {
 	return l
 }
 
+// MemoryUsage returns the container's current memory usage in bytes from
+// cgroup v2 or v1 without triggering runtime.ReadMemStats (no stop-the-world).
+// Returns 0 when unavailable.
+func MemoryUsage() int64 {
+	for _, name := range []string{"memory.current", "memory/memory.usage_in_bytes"} {
+		if v, ok := readInt(name); ok {
+			return v
+		}
+	}
+	return 0
+}
+
 // ReadUsage reports what has been used so far.
 func ReadUsage() (u Usage) {
 	if s := stat("cpu.stat"); len(s) > 0 { // v2 (v1 keeps this file in a subdirectory)
@@ -128,12 +140,7 @@ func ReadUsage() (u Usage) {
 			u.CPU = time.Duration((cpuSample[0].Value.Float64() - cpuSample[1].Value.Float64()) * float64(time.Second))
 		}
 	}
-	for _, name := range []string{"memory.current", "memory/memory.usage_in_bytes"} {
-		if v, ok := readInt(name); ok {
-			u.Memory = v
-			break
-		}
-	}
+	u.Memory = MemoryUsage()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	u.Heap = int64(ms.HeapInuse)

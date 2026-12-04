@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -411,6 +412,33 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 	}
 }
 
+// socketMemoryBudget computes dynamic per-socket TCP receive window clamp and
+// send-queue low-water mark directly from live cgroup memory headroom and active
+// socket count, avoiding static ratios that either starve low-concurrency flows
+// or allow high-concurrency bursts to OOMKill.
+func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sendLowat int) {
+	if memLimit <= 0 {
+		return 0, 0
+	}
+	avail := memLimit - memUsed
+	if avail < 0 {
+		avail = 0
+	}
+	sockets := max(2, liveSockets)
+	perDir := avail / int64(sockets) / 2
+	const tcpMinWindow = 64 << 10 // Linux TCP minimum viable window floor
+	if perDir < tcpMinWindow {
+		perDir = tcpMinWindow
+	}
+	if maxCap := memLimit / 2; perDir > maxCap {
+		perDir = maxCap
+	}
+	if perDir > math.MaxInt32 {
+		perDir = math.MaxInt32
+	}
+	return int(perDir), int(perDir)
+}
+
 func (s *WsTransport) tunnelListener() {
 	// This listener is a worker of g, started after Restart republished the
 	// channels, so it reads them once here.
@@ -424,17 +452,25 @@ func (s *WsTransport) tunnelListener() {
 	// every probe that reached the listener.
 	expectedAuth := "Bearer " + s.config.Token
 
-	// When running inside a memory-limited container, clamp each socket's TCP
-	// advertised receive window (TCP_WINDOW_CLAMP = bufCap) and unsent send queue
-	// (TCP_NOTSENT_LOWAT = bufCap*3/4). On a 200 MB / 0.1 vCPU pod, 1.17 MB of
-	// unsent send buffer lets splice(2) keep the pipe full across 90 ms CFS
-	// sleeps (600+ Mbps) while staying 3.4x below uncapped 4 MB tcp_wmem so
-	// kernel sk_buff memory never OOMKills.
-	var rcvClamp, sendLowat int
-	if bufCap := proclimits.SocketBufferCap(); bufCap > 0 {
-		rcvClamp = bufCap
-		sendLowat = max(256<<10, bufCap*3/4)
-		s.logger.Infof("container memory limit detected: clamping ws TCP window to %d KB and notsent_lowat to %d KB (preserving autotuning)", rcvClamp>>10, sendLowat>>10)
+	// When running inside a memory-limited container, size each socket's TCP
+	// receive window (TCP_WINDOW_CLAMP) and unsent send queue (TCP_NOTSENT_LOWAT)
+	// dynamically from live cgroup memory headroom and active sockets.
+	memLimit := proclimits.Read().Memory
+	var memMu sync.Mutex
+	var lastMemAt time.Time
+	var lastMemUsed int64
+	sampleMemUsed := func() int64 {
+		memMu.Lock()
+		defer memMu.Unlock()
+		now := time.Now()
+		if lastMemAt.IsZero() || now.Sub(lastMemAt) >= 200*time.Millisecond {
+			lastMemUsed = proclimits.MemoryUsage()
+			lastMemAt = now
+		}
+		return lastMemUsed
+	}
+	if memLimit > 0 {
+		s.logger.Infof("container memory limit detected (%d MB): sizing ws TCP buffers dynamically from live cgroup usage and active sockets", memLimit>>20)
 	}
 
 	// Non-tunnel requests go to the decoy `fallback` when one is configured. With
@@ -448,7 +484,9 @@ func (s *WsTransport) tunnelListener() {
 				// The socket did not come from a port listener, so give it the
 				// options a mapped port's sockets get.
 				network.TuneUserConn(conn, 0, 0, s.config.Nodelay, s.config.KeepAlive)
-				if rcvClamp > 0 || sendLowat > 0 {
+				if memLimit > 0 {
+					liveSockets := int(atomic.LoadInt32(&s.activeFlows))*2 + len(tunnelCh) + 2
+					rcvClamp, sendLowat := socketMemoryBudget(memLimit, sampleMemUsed(), liveSockets)
 					network.ClampContainerSocket(conn, rcvClamp, sendLowat)
 				}
 				if g.ctx.Err() != nil {
@@ -518,7 +556,9 @@ func (s *WsTransport) tunnelListener() {
 				return
 			}
 			network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
-			if rcvClamp > 0 || sendLowat > 0 {
+			if memLimit > 0 {
+				liveSockets := int(atomic.LoadInt32(&s.activeFlows))*2 + len(tunnelCh) + 2
+				rcvClamp, sendLowat := socketMemoryBudget(memLimit, sampleMemUsed(), liveSockets)
 				network.ClampContainerSocket(netConn, rcvClamp, sendLowat)
 			}
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)

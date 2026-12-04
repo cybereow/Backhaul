@@ -424,3 +424,25 @@ func TestWSSetupRetryPreservesOriginalExpiry(t *testing.T) {
 		t.Fatal("handleLoop did not return after cancel")
 	}
 }
+
+func TestSocketMemoryBudget(t *testing.T) {
+	if r, s := socketMemoryBudget(0, 50<<20, 10); r != 0 || s != 0 {
+		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
+	}
+	const podLimit = 200 << 20
+	// Low usage / few sockets: wide-open (> 4 MB)
+	rLow, sLow := socketMemoryBudget(podLimit, 25<<20, 18)
+	if rLow <= 4<<20 || sLow <= 4<<20 {
+		t.Fatalf("low usage/concurrency budget too small: r=%d s=%d, want > 4 MiB", rLow, sLow)
+	}
+	// High usage / many sockets: tight (< 512 KB)
+	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
+	if rHigh >= 512<<10 || sHigh >= 512<<10 || rHigh < 64<<10 {
+		t.Fatalf("high usage/concurrency budget out of range: r=%d s=%d", rHigh, sHigh)
+	}
+	// Exhausted memory: clamped to 64 KiB TCP minimum window floor
+	rMin, sMin := socketMemoryBudget(podLimit, podLimit+10<<20, 50)
+	if rMin != 64<<10 || sMin != 64<<10 {
+		t.Fatalf("exhausted memory budget = (%d, %d), want (65536, 65536)", rMin, sMin)
+	}
+}

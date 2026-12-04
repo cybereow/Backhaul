@@ -277,20 +277,30 @@ func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
 	g.notifyLocked()
 }
 
-func isRateOrTimeoutErr(err error) bool {
+func isSevereBanOrTimeoutErr(err error) bool {
 	if err == nil {
 		return false
 	}
 	var httpErr *network.DialHTTPError
-	if errors.As(err, &httpErr) && (httpErr.StatusCode == 429 || httpErr.StatusCode == 503) {
+	if errors.As(err, &httpErr) && httpErr.StatusCode == 429 {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "429") ||
-		strings.Contains(msg, "503") ||
 		strings.Contains(msg, "i/o timeout") ||
 		strings.Contains(msg, "deadline exceeded") ||
 		strings.Contains(msg, "timed out")
+}
+
+func isRateOrTimeoutErr(err error) bool {
+	if isSevereBanOrTimeoutErr(err) {
+		return true
+	}
+	var httpErr *network.DialHTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == 503 {
+		return true
+	}
+	return err != nil && strings.Contains(err.Error(), "503")
 }
 
 func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
@@ -323,7 +333,9 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 	maxWait := 30 * time.Second
 	if isRateOrTimeoutErr(err) {
 		base = max(g.srtt*2, 2*time.Second)
-		maxWait = 60 * time.Second
+		if isSevereBanOrTimeoutErr(err) {
+			maxWait = 60 * time.Second
+		}
 	}
 	shift := g.failures - 1
 	if shift < 0 {

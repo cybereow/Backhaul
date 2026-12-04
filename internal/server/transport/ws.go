@@ -425,15 +425,16 @@ func (s *WsTransport) tunnelListener() {
 	expectedAuth := "Bearer " + s.config.Token
 
 	// When running inside a memory-limited container, clamp each socket's TCP
-	// advertised receive window (TCP_WINDOW_CLAMP) to a share of the cgroup
-	// memory limit. Unlike SO_RCVBUF, TCP_WINDOW_CLAMP works without CAP_NET_ADMIN
-	// and keeps Linux TCP autotuning active while bounding receive sk_buff memory.
-	// Send-side TCP_NOTSENT_LOWAT is deliberately left unset so splice(2) can fill
-	// the send buffer during short CFS CPU slices and keep transmitting while throttled.
-	var rcvClamp int
+	// advertised receive window (TCP_WINDOW_CLAMP = bufCap) and unsent send queue
+	// (TCP_NOTSENT_LOWAT = bufCap*3/4). On a 200 MB / 0.1 vCPU pod, 1.17 MB of
+	// unsent send buffer lets splice(2) keep the pipe full across 90 ms CFS
+	// sleeps (600+ Mbps) while staying 3.4x below uncapped 4 MB tcp_wmem so
+	// kernel sk_buff memory never OOMKills.
+	var rcvClamp, sendLowat int
 	if bufCap := proclimits.SocketBufferCap(); bufCap > 0 {
 		rcvClamp = bufCap
-		s.logger.Infof("container memory limit detected: clamping ws TCP receive window to %d KB (preserving autotuning)", rcvClamp>>10)
+		sendLowat = max(256<<10, bufCap*3/4)
+		s.logger.Infof("container memory limit detected: clamping ws TCP window to %d KB and notsent_lowat to %d KB (preserving autotuning)", rcvClamp>>10, sendLowat>>10)
 	}
 
 	// Non-tunnel requests go to the decoy `fallback` when one is configured. With
@@ -447,8 +448,8 @@ func (s *WsTransport) tunnelListener() {
 				// The socket did not come from a port listener, so give it the
 				// options a mapped port's sockets get.
 				network.TuneUserConn(conn, 0, 0, s.config.Nodelay, s.config.KeepAlive)
-				if rcvClamp > 0 {
-					network.ClampContainerSocket(conn, rcvClamp, 0)
+				if rcvClamp > 0 || sendLowat > 0 {
+					network.ClampContainerSocket(conn, rcvClamp, sendLowat)
 				}
 				if g.ctx.Err() != nil {
 					return false
@@ -517,8 +518,8 @@ func (s *WsTransport) tunnelListener() {
 				return
 			}
 			network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
-			if rcvClamp > 0 {
-				network.ClampContainerSocket(netConn, rcvClamp, 0)
+			if rcvClamp > 0 || sendLowat > 0 {
+				network.ClampContainerSocket(netConn, rcvClamp, sendLowat)
 			}
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
 

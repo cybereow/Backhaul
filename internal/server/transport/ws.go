@@ -70,6 +70,12 @@ type WsTransport struct {
 	moves      atomic.Int64
 	retireMu   sync.Mutex
 	lastRetire time.Time
+
+	memLimit    int64
+	memLimitSet atomic.Bool
+	memMu       sync.Mutex
+	lastMemAt   time.Time
+	lastMemUsed int64
 }
 
 type WsConfig struct {
@@ -439,6 +445,39 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 	return int(perDir), int(perDir)
 }
 
+func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
+	if !s.memLimitSet.Load() {
+		s.memMu.Lock()
+		if !s.memLimitSet.Load() {
+			s.memLimit = proclimits.Read().Memory
+			s.memLimitSet.Store(true)
+			if s.memLimit > 0 {
+				s.logger.Infof("container memory limit detected (%d MB): sizing active ws flow TCP buffers from live cgroup usage", s.memLimit>>20)
+			}
+		}
+		s.memMu.Unlock()
+	}
+	if s.memLimit <= 0 {
+		return
+	}
+	s.memMu.Lock()
+	now := time.Now()
+	if s.lastMemAt.IsZero() || now.Sub(s.lastMemAt) >= 200*time.Millisecond {
+		s.lastMemUsed = proclimits.MemoryUsage()
+		s.lastMemAt = now
+	}
+	used := s.lastMemUsed
+	s.memMu.Unlock()
+
+	activeSockets := max(2, int(atomic.LoadInt32(&s.activeFlows))*2)
+	rcvClamp, sendLowat := socketMemoryBudget(s.memLimit, used, activeSockets)
+	for _, c := range conns {
+		if c != nil {
+			network.ClampContainerSocket(c, rcvClamp, sendLowat)
+		}
+	}
+}
+
 func (s *WsTransport) tunnelListener() {
 	// This listener is a worker of g, started after Restart republished the
 	// channels, so it reads them once here.
@@ -452,27 +491,6 @@ func (s *WsTransport) tunnelListener() {
 	// every probe that reached the listener.
 	expectedAuth := "Bearer " + s.config.Token
 
-	// When running inside a memory-limited container, size each socket's TCP
-	// receive window (TCP_WINDOW_CLAMP) and unsent send queue (TCP_NOTSENT_LOWAT)
-	// dynamically from live cgroup memory headroom and active sockets.
-	memLimit := proclimits.Read().Memory
-	var memMu sync.Mutex
-	var lastMemAt time.Time
-	var lastMemUsed int64
-	sampleMemUsed := func() int64 {
-		memMu.Lock()
-		defer memMu.Unlock()
-		now := time.Now()
-		if lastMemAt.IsZero() || now.Sub(lastMemAt) >= 200*time.Millisecond {
-			lastMemUsed = proclimits.MemoryUsage()
-			lastMemAt = now
-		}
-		return lastMemUsed
-	}
-	if memLimit > 0 {
-		s.logger.Infof("container memory limit detected (%d MB): sizing ws TCP buffers dynamically from live cgroup usage and active sockets", memLimit>>20)
-	}
-
 	// Non-tunnel requests go to the decoy `fallback` when one is configured. With
 	// neither `ports` nor `fallback`, they are carried through the tunnel to the
 	// same port on the client instead (see bindForwardPort).
@@ -484,11 +502,6 @@ func (s *WsTransport) tunnelListener() {
 				// The socket did not come from a port listener, so give it the
 				// options a mapped port's sockets get.
 				network.TuneUserConn(conn, 0, 0, s.config.Nodelay, s.config.KeepAlive)
-				if memLimit > 0 {
-					liveSockets := int(atomic.LoadInt32(&s.activeFlows))*2 + len(tunnelCh) + 2
-					rcvClamp, sendLowat := socketMemoryBudget(memLimit, sampleMemUsed(), liveSockets)
-					network.ClampContainerSocket(conn, rcvClamp, sendLowat)
-				}
 				if g.ctx.Err() != nil {
 					return false
 				}
@@ -556,11 +569,6 @@ func (s *WsTransport) tunnelListener() {
 				return
 			}
 			network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
-			if memLimit > 0 {
-				liveSockets := int(atomic.LoadInt32(&s.activeFlows))*2 + len(tunnelCh) + 2
-				rcvClamp, sendLowat := socketMemoryBudget(memLimit, sampleMemUsed(), liveSockets)
-				network.ClampContainerSocket(netConn, rcvClamp, sendLowat)
-			}
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
 
 			if r.URL.Path == channelPath {
@@ -1063,6 +1071,7 @@ func (s *WsTransport) handleLoop() {
 					tunnelConn, userConn, bornAt := tunnelConnection.conn, localConn.conn, tunnelConnection.born
 					remoteTarget := localConn.remoteAddr
 					atomic.AddInt32(&s.activeFlows, 1)
+					s.clampActiveFlowSockets(tunnelConn.NetConn(), userConn)
 					if !g.start(func() {
 						defer atomic.AddInt32(&s.activeFlows, -1)
 						if raw3ID != 0 {

@@ -49,8 +49,7 @@ func attemptTcpDialer(
 	mss int,
 ) (*net.TCPConn, error) {
 
-	//Resolve the address to a TCP address
-	tcpAddr, err := net.ResolveTCPAddr("tcp", remoteAddress)
+	host, port, err := net.SplitHostPort(remoteAddress)
 	if err != nil {
 		return nil, fmt.Errorf("DNS resolution: %v", err)
 	}
@@ -110,13 +109,62 @@ func attemptTcpDialer(
 		LocalAddr:       localTCPAddr,
 	}
 
-	// Dial the TCP connection with a timeout
-	conn, err := dialer.DialContext(ctx, "tcp", tcpAddr.String())
-	if err != nil {
-		return nil, err
+	// Fast path for literal IPs (including loopback).
+	if ip := net.ParseIP(host); ip != nil {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if err != nil {
+			return nil, err
+		}
+		return finishTCPConn(conn, nodelay)
 	}
 
-	// Type assert the net.Conn to *net.TCPConn
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("DNS resolution: %v", err)
+	}
+	if len(ips) == 1 {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), port))
+		if err != nil {
+			return nil, err
+		}
+		return finishTCPConn(conn, nodelay)
+	}
+
+	candidates := defaultIPHealth.orderIPs(ips, time.Now())
+	var lastErr error
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		dialCtx := ctx
+		var cancel context.CancelFunc
+		if len(candidates) > 1 && timeout > 0 {
+			perTry := timeout / time.Duration(len(candidates))
+			if perTry < 2*time.Second {
+				perTry = 2 * time.Second
+			}
+			if perTry > timeout {
+				perTry = timeout
+			}
+			dialCtx, cancel = context.WithTimeout(ctx, perTry)
+		}
+		conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(cand.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			defaultIPHealth.recordSuccess(cand.String())
+			return finishTCPConn(conn, nodelay)
+		}
+		if ctx.Err() == nil {
+			defaultIPHealth.recordFailure(cand.String(), timeout, time.Now())
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func finishTCPConn(conn net.Conn, nodelay bool) (*net.TCPConn, error) {
 	tcpConn, ok := conn.(*net.TCPConn)
 	if !ok {
 		conn.Close()
@@ -124,8 +172,7 @@ func attemptTcpDialer(
 	}
 
 	if !nodelay {
-		err = tcpConn.SetNoDelay(false)
-		if err != nil {
+		if err := tcpConn.SetNoDelay(false); err != nil {
 			tcpConn.Close()
 			return nil, fmt.Errorf("failed to set TCP_NODELAY to %v: %w", nodelay, err)
 		}

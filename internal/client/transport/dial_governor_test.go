@@ -171,3 +171,49 @@ func TestDialGovernorConcurrentFailuresDebounceRateReduction(t *testing.T) {
 			g.currentRate, g.maxRate, rateAfterOne, maxRateAfterOne, initRate, initMaxRate)
 	}
 }
+
+func TestDialGovernorNoZeroMsBurst(t *testing.T) {
+	g := newDialGovernor(true, 16, 1, 0)
+	rel1, _, ok1 := g.acquire(context.Background(), dialKindTunnel, time.Second)
+	if !ok1 {
+		t.Fatal("first acquire failed")
+	}
+	defer rel1()
+
+	start := time.Now()
+	rel2, _, ok2 := g.acquire(context.Background(), dialKindTunnel, 2*time.Second)
+	elapsed := time.Since(start)
+	if !ok2 {
+		t.Fatal("second acquire failed")
+	}
+	defer rel2()
+
+	// At initRate=2.0/s, interval=500ms; second dial must be paced, not 0ms burst.
+	if elapsed < 200*time.Millisecond {
+		t.Fatalf("second acquire was not paced (elapsed=%v, expected >= 200ms)", elapsed)
+	}
+}
+
+func TestDialGovernorStepwiseFailureRecovery(t *testing.T) {
+	g := newDialGovernor(true, 16, 1, 0)
+	errTimeout := errors.New("i/o timeout")
+	now := time.Now()
+
+	for i := 0; i < 4; i++ {
+		g.onFailure(now.Add(time.Duration(i)*2*time.Second), errTimeout)
+	}
+	if g.failures != 4 {
+		t.Fatalf("failures = %d, want 4", g.failures)
+	}
+
+	for want := 3; want >= 1; want-- {
+		g.onSuccess(now.Add(10*time.Second), 50*time.Millisecond)
+		if g.failures != want || !g.failing() {
+			t.Fatalf("after recovery step, failures=%d failing=%v, want %d and true", g.failures, g.failing(), want)
+		}
+	}
+	g.onSuccess(now.Add(11*time.Second), 50*time.Millisecond)
+	if g.failures != 0 || g.failing() {
+		t.Fatalf("after 4th success, failures=%d failing=%v, want 0 and false", g.failures, g.failing())
+	}
+}

@@ -598,3 +598,27 @@ func TestPruneRetiredTunnels(t *testing.T) {
 		t.Fatal("replacement connection lost from generation")
 	}
 }
+
+func TestClaimRawTunnelWithoutRequestNewDoesNotSpamReqChan(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	g := newWsGeneration(s.ctx)
+	s.tunnelChannel = make(chan TunnelChannel, 4)
+	s.reqNewConnChan = make(chan struct{}, 4)
+
+	// With requestNew=false and an empty pool, reqNewConnChan must stay empty.
+	if _, err := s.claimRawTunnelWithGenOpts(s.ctx, g, 30*time.Millisecond, false); err == nil {
+		t.Fatal("expected error from empty tunnelChannel")
+	}
+	if len(s.reqNewConnChan) != 0 {
+		t.Fatalf("len(reqNewConnChan) = %d with requestNew=false, want 0", len(s.reqNewConnChan))
+	}
+
+	// With requestNew=true, it emits exactly one request.
+	if _, err := s.claimRawTunnelWithGenOpts(s.ctx, g, 30*time.Millisecond, true); err == nil {
+		t.Fatal("expected error from empty tunnelChannel")
+	}
+	if len(s.reqNewConnChan) != 1 {
+		t.Fatalf("len(reqNewConnChan) = %d with requestNew=true, want 1", len(s.reqNewConnChan))
+	}
+}

@@ -63,11 +63,11 @@ func computeGovernorBounds(poolSize, numEndpoints int, maxDialRate float64) (ini
 		maxRate = maxDialRate
 		maxCwnd = min(ceiling, float64(max(1, int(maxDialRate))))
 	} else {
-		maxRate = min(8.0, 1.5+float64(ep)*1.5)
+		maxRate = min(8.0, 4.0+float64(ep)*2.0)
 		maxCwnd = float64(min(6, max(4, ep*2)))
 	}
 	initCwnd = min(maxCwnd, float64(max(2, ep)))
-	initRate = min(maxRate, max(2.0, maxRate*0.65))
+	initRate = min(maxRate, max(4.0, maxRate*0.65))
 	return initCwnd, maxCwnd, initRate, maxRate
 }
 
@@ -463,7 +463,7 @@ func (g *dialGovernor) acquire(ctx context.Context, kind dialKind, maxWait time.
 			}
 		}
 
-		earliest := now
+		earliest := now.Add(-interval)
 		if g.nextAt.IsZero() || g.nextAt.Before(earliest) {
 			g.nextAt = earliest
 		}

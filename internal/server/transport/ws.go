@@ -427,9 +427,10 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 
 // socketMemoryBudget computes dynamic per-socket TCP receive window clamp and
 // send-queue low-water mark directly from live cgroup memory headroom and active
-// socket count. When memory usage is under half of the container limit (no
-// memory pressure), sendLowat stays 0 so lingering idle flows never starve
-// splice(2); under actual memory pressure both directions tighten proportionally.
+// socket count. When memory usage is within 3/4 of the container limit
+// (matching proclimits.memoryShare / GOMEMLIMIT), sendLowat stays 0 so lingering
+// idle flows never starve splice(2); under actual memory pressure both
+// directions tighten proportionally.
 func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sendLowat int) {
 	if memLimit <= 0 {
 		return 0, 0
@@ -452,7 +453,7 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 		}
 		return int(v)
 	}
-	if memUsed <= memLimit/2 {
+	if memUsed <= memLimit*3/4 {
 		return clampVal(avail / int64(sockets)), 0
 	}
 	perDir := clampVal(avail / int64(sockets) / 2)
@@ -484,7 +485,7 @@ func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
 	s.memMu.Unlock()
 
 	var liveSockets int
-	if used <= s.memLimit/2 {
+	if used <= s.memLimit*3/4 {
 		liveSockets = max(2, (int(s.bulkFlows.Load())+1)*2)
 	} else {
 		liveSockets = max(2, int(atomic.LoadInt32(&s.activeFlows))*2)

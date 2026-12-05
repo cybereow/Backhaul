@@ -139,12 +139,9 @@ func attemptTcpDialer(
 		dialCtx := ctx
 		var cancel context.CancelFunc
 		if len(candidates) > 1 && timeout > 0 {
-			perTry := timeout / time.Duration(len(candidates))
-			if perTry < 2*time.Second {
-				perTry = 2 * time.Second
-			}
-			if perTry > timeout {
-				perTry = timeout
+			perTry := min(timeout/time.Duration(len(candidates)), 2*time.Second)
+			if perTry < 500*time.Millisecond {
+				perTry = min(timeout, 500*time.Millisecond)
 			}
 			dialCtx, cancel = context.WithTimeout(ctx, perTry)
 		}
@@ -157,7 +154,8 @@ func attemptTcpDialer(
 			return finishTCPConn(conn, nodelay)
 		}
 		if ctx.Err() == nil {
-			defaultIPHealth.recordFailure(cand.String(), timeout, time.Now())
+			cooldownBase := max(timeout*4, 60*time.Second)
+			defaultIPHealth.recordFailure(cand.String(), cooldownBase, time.Now())
 		}
 		lastErr = err
 	}

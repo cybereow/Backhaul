@@ -178,19 +178,25 @@ func TestDialGovernorNoZeroMsBurst(t *testing.T) {
 	if !ok1 {
 		t.Fatal("first acquire failed")
 	}
-	defer rel1()
+	rel1()
 
-	start := time.Now()
-	rel2, _, ok2 := g.acquire(context.Background(), dialKindTunnel, 2*time.Second)
-	elapsed := time.Since(start)
+	rel2, _, ok2 := g.acquire(context.Background(), dialKindTunnel, time.Second)
 	if !ok2 {
 		t.Fatal("second acquire failed")
 	}
-	defer rel2()
+	rel2()
 
-	// At initRate=2.0/s, interval=500ms; second dial must be paced, not 0ms burst.
-	if elapsed < 200*time.Millisecond {
-		t.Fatalf("second acquire was not paced (elapsed=%v, expected >= 200ms)", elapsed)
+	start := time.Now()
+	rel3, _, ok3 := g.acquire(context.Background(), dialKindTunnel, 2*time.Second)
+	elapsed := time.Since(start)
+	if !ok3 {
+		t.Fatal("third acquire failed")
+	}
+	defer rel3()
+
+	// At initRate=4.0/s (interval=250ms) with 1 burst credit, the 3rd dial must be paced.
+	if elapsed < 100*time.Millisecond {
+		t.Fatalf("third acquire was not paced (elapsed=%v, expected >= 100ms)", elapsed)
 	}
 }
 

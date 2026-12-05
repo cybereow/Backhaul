@@ -646,11 +646,23 @@ func (s *WsTransport) tunnelListener() {
 					rawOK:   strings.HasPrefix(r.URL.Path, basePath+handlers.RawTunnelSuffix),
 					born:    time.Now(),
 				}
+				queued := false
 				select {
 				case tunnelCh <- wsConn:
-					g.start(func() { s.keepAlive(&wsConn) })
-					s.logger.Debugf("websocket connection accepted from %s", conn.RemoteAddr().String())
+					queued = true
 				default:
+					if s.pruneRetiredTunnels(g, tunnelCh) > 0 {
+						select {
+						case tunnelCh <- wsConn:
+							queued = true
+						default:
+						}
+					}
+				}
+				if queued {
+					g.start(func() { s.keepAlive(g, &wsConn) })
+					s.logger.Debugf("websocket connection accepted from %s", conn.RemoteAddr().String())
+				} else {
 					s.logger.Warnf("websocket tunnel channel is full, closing connection from %s", conn.RemoteAddr().String())
 					conn.Close()
 					g.release(conn)
@@ -1252,7 +1264,38 @@ func (s *WsTransport) closeIdleTunnel(conn *TunnelChannel) bool {
 	return true
 }
 
-func (s *WsTransport) keepAlive(conn *TunnelChannel) {
+// pruneRetiredTunnels performs a single non-blocking pass over the currently
+// queued items in tunnelCh, discarding retired tombstones (and releasing them
+// from g) while requeueing live connections.
+func (s *WsTransport) pruneRetiredTunnels(g *wsGeneration, tunnelCh chan TunnelChannel) int {
+	n := len(tunnelCh)
+	pruned := 0
+	for i := 0; i < n; i++ {
+		select {
+		case tc := <-tunnelCh:
+			if tc.isRetired() {
+				if g != nil {
+					g.release(tc.conn)
+				}
+				pruned++
+				continue
+			}
+			select {
+			case tunnelCh <- tc:
+			default:
+				tc.conn.Close()
+				if g != nil {
+					g.release(tc.conn)
+				}
+			}
+		default:
+			return pruned
+		}
+	}
+	return pruned
+}
+
+func (s *WsTransport) keepAlive(g *wsGeneration, conn *TunnelChannel) {
 	ctx, tunnelCh, reqCh := s.ctx, s.tunnelChannel, s.reqNewConnChan
 	// Jittered like the control channel heartbeat: a pool of idle connections
 	// all pinging on the same fixed period is a strong traffic fingerprint. The
@@ -1286,6 +1329,10 @@ func (s *WsTransport) keepAlive(conn *TunnelChannel) {
 			return
 		case <-rotate:
 			if s.retireIdleTunnel(ctx, tunnelCh, reqCh, conn) {
+				if g != nil {
+					g.release(conn.conn)
+				}
+				s.pruneRetiredTunnels(g, tunnelCh)
 				return
 			}
 			rotate = nil
@@ -1301,8 +1348,14 @@ func (s *WsTransport) keepAlive(conn *TunnelChannel) {
 			}
 
 			if err := conn.conn.WriteMessage(network.BinaryMessage, []byte{utils.SG_Ping}); err != nil {
-				conn.mu.Unlock()
+				if conn.retired != nil {
+					conn.retired.Store(true)
+				}
 				conn.conn.Close()
+				if g != nil {
+					g.release(conn.conn)
+				}
+				s.pruneRetiredTunnels(g, tunnelCh)
 				return
 			}
 			conn.mu.Unlock()

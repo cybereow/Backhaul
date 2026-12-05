@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -481,5 +482,119 @@ func TestChannelHandlerExitsOnReadEOF(t *testing.T) {
 	case <-s.reqNewConnChan:
 	default:
 		t.Fatal("reqNewConnChan signal was unexpectedly consumed")
+	}
+}
+
+func TestPruneRetiredTunnels(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	g := newWsGeneration(s.ctx)
+
+	tunnelCh := make(chan TunnelChannel, 4)
+
+	_, r1 := makeWsConnPair(t)
+	_, r2 := makeWsConnPair(t)
+	_, l1 := makeWsConnPair(t)
+	_, l2 := makeWsConnPair(t)
+
+	for _, c := range []*network.WebSocketConn{r1, r2, l1, l2} {
+		if !g.own(c) {
+			t.Fatal("expected g.own to succeed")
+		}
+	}
+
+	retFlag1 := &atomic.Bool{}
+	retFlag1.Store(true)
+	retFlag2 := &atomic.Bool{}
+	retFlag2.Store(true)
+
+	tunnelCh <- TunnelChannel{conn: r1, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: retFlag1}
+	tunnelCh <- TunnelChannel{conn: l1, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+	tunnelCh <- TunnelChannel{conn: r2, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: retFlag2}
+	tunnelCh <- TunnelChannel{conn: l2, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+
+	pruned := s.pruneRetiredTunnels(g, tunnelCh)
+	if pruned != 2 {
+		t.Fatalf("pruned = %d, want 2", pruned)
+	}
+	if len(tunnelCh) != 2 {
+		t.Fatalf("len(tunnelCh) = %d, want 2", len(tunnelCh))
+	}
+
+	var kept []*network.WebSocketConn
+	for len(tunnelCh) > 0 {
+		tc := <-tunnelCh
+		if tc.isRetired() {
+			t.Fatal("retired tunnel remained in tunnelCh after prune")
+		}
+		kept = append(kept, tc.conn)
+	}
+	if len(kept) != 2 || kept[0] != l1 || kept[1] != l2 {
+		t.Fatalf("unexpected kept connections: %v", kept)
+	}
+
+	g.mu.Lock()
+	_, r1Owned := g.owned[r1]
+	_, r2Owned := g.owned[r2]
+	_, l1Owned := g.owned[l1]
+	_, l2Owned := g.owned[l2]
+	g.mu.Unlock()
+	if r1Owned || r2Owned {
+		t.Fatalf("retired connections still owned by generation: r1=%v r2=%v", r1Owned, r2Owned)
+	}
+	if !l1Owned || !l2Owned {
+		t.Fatalf("live connections lost from generation: l1=%v l2=%v", l1Owned, l2Owned)
+	}
+
+	// Verify keepAlive rotation prunes the retired tombstone and releases ownership.
+	s.config.MaxConnAge = 40 * time.Millisecond
+	s.config.Heartbeat = time.Hour
+	s.tunnelChannel = make(chan TunnelChannel, 4)
+	s.reqNewConnChan = make(chan struct{}, 4)
+
+	_, rotConn := makeWsConnPair(t)
+	_, replConn := makeWsConnPair(t)
+	if !g.own(rotConn) || !g.own(replConn) {
+		t.Fatal("expected g.own to succeed")
+	}
+	tc := TunnelChannel{conn: rotConn, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+	repl := TunnelChannel{conn: replConn, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+	s.tunnelChannel <- tc
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.keepAlive(g, &tc)
+	}()
+
+	select {
+	case <-s.reqNewConnChan:
+		s.tunnelChannel <- repl
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepAlive did not request a replacement connection")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepAlive did not retire and exit within timeout")
+	}
+
+	if len(s.tunnelChannel) != 1 {
+		t.Fatalf("len(s.tunnelChannel) = %d after rotation, want 1 (replacement only)", len(s.tunnelChannel))
+	}
+	remaining := <-s.tunnelChannel
+	if remaining.conn != replConn || remaining.isRetired() {
+		t.Fatalf("expected live replacement connection in tunnelChannel, got retired=%v", remaining.isRetired())
+	}
+	g.mu.Lock()
+	_, rotOwned := g.owned[rotConn]
+	_, replOwned := g.owned[replConn]
+	g.mu.Unlock()
+	if rotOwned {
+		t.Fatal("rotated connection still owned by generation")
+	}
+	if !replOwned {
+		t.Fatal("replacement connection lost from generation")
 	}
 }

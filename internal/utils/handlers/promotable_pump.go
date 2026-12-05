@@ -83,6 +83,8 @@ type PumpSwapper struct {
 	replayEnd    func() // nil, or called once when replay is given up (OnReplayEnd)
 
 	holdReleased bool          // HoldReleasedTunnels
+	rawOffload   bool          // EnableRawSpliceOffload
+	rawOffloaded atomic.Bool   // true once either direction switched to unframed raw/splice
 	freezeWake   chan struct{} // FreezeUp nudges an upload pump parked on a full replay ring
 	upDst        net.Conn      // the tunnel the upload pump writes to (guarded by mu); acks go there too
 	proxyHeader  []byte        // the PROXY protocol header written before Start: payload that replay must retain
@@ -372,7 +374,56 @@ func (p *PumpSwapper) start() {
 func (p *PumpSwapper) Swappable() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.aborted && !p.suspended && !p.freezeReq && !(p.upEnded && p.dlEnded)
+	return !p.aborted && !p.suspended && !p.freezeReq && !p.rawOffloaded.Load() && !(p.upEnded && p.dlEnded)
+}
+
+// EnableRawSpliceOffload allows a bulk RAW3 flow (>= 1 MiB within 500 ms) to
+// switch in-place via hcRawSwitch to unframed kernel splice(2). Must be called
+// before Start.
+func (p *PumpSwapper) EnableRawSpliceOffload() {
+	p.rawOffload = true
+}
+
+// RawOffloaded reports whether the flow has offloaded to unframed raw/splice.
+func (p *PumpSwapper) RawOffloaded() bool {
+	return p.rawOffloaded.Load()
+}
+
+func (p *PumpSwapper) disableReplayLocked() {
+	if r := p.replaying(); r != nil {
+		r.off.Store(true)
+		r.ring.discard()
+		if p.replayEnd != nil {
+			p.replayEnd()
+			p.replayEnd = nil
+		}
+	}
+}
+
+func unwrapRawReadConn(c net.Conn) ([]byte, net.Conn) {
+	if hc, ok := c.(*halfCloseConn); ok {
+		c = hc.RawConn()
+	}
+	if dr, ok := c.(*DetachedRawConn); ok {
+		return dr.TakeLeft()
+	}
+	if pc, ok := c.(PrefixedConn); ok {
+		return pc.TakePrefix()
+	}
+	return nil, c
+}
+
+func unwrapRawWriteConn(c net.Conn) net.Conn {
+	if hc, ok := c.(*halfCloseConn); ok {
+		c = hc.RawConn()
+	}
+	if dr, ok := c.(*DetachedRawConn); ok {
+		return dr.NetConn()
+	}
+	if nc, ok := c.(interface{ NetConn() net.Conn }); ok {
+		return nc.NetConn()
+	}
+	return c
 }
 
 // unswappableLocked is the error for a swap that cannot be started, saying why.
@@ -720,6 +771,46 @@ func readBufFor(dst net.Conn, full []byte) []byte {
 	return full
 }
 
+const (
+	rawOffloadBytes  = 1 << 20
+	rawOffloadWindow = 500 * time.Millisecond
+)
+
+func (p *PumpSwapper) spliceRemainder(dst, src net.Conn, pre []byte, counter *atomic.Uint64, usage *web.Usage, remotePort int, sniffer bool) bool {
+	if len(pre) > 0 {
+		pw, perr := writeFull(dst, pre)
+		counter.Add(uint64(pw))
+		if sniffer && pw > 0 {
+			usage.AddOrUpdatePort(remotePort, uint64(pw))
+		}
+		if perr != nil {
+			p.Abort()
+			return false
+		}
+	}
+	var n64 int64
+	var cerr error
+	_, dstTCP := dst.(*net.TCPConn)
+	_, srcTCP := src.(*net.TCPConn)
+	if dstTCP && srcTCP {
+		n64, cerr = io.Copy(dst, src)
+	} else {
+		bufPtr := copyBufferPool.Get().(*[]byte)
+		n64, cerr = io.CopyBuffer(onlyWriter{dst}, src, *bufPtr)
+		copyBufferPool.Put(bufPtr)
+	}
+	counter.Add(uint64(n64))
+	if sniffer && n64 > 0 {
+		usage.AddOrUpdatePort(remotePort, uint64(n64))
+	}
+	if cerr != nil {
+		p.Abort()
+		return false
+	}
+	closeWrite(dst)
+	return true
+}
+
 func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer bool) {
 	app := p.app
 	bufPtr := copyBufferPool.Get().(*[]byte)
@@ -733,6 +824,8 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 	p.mu.Unlock()
 	var srcErr error // how the app read ended; delivered to whichever tunnel is current
 	pend := 0        // bytes of buf read from the app but not yet retained or sent
+	var winStart time.Time
+	var winBytes int
 
 	for { // one pass per tunnel the flow is carried on
 		var installCh, suspendCh, thawCh chan struct{}
@@ -797,6 +890,41 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 						if werr != nil && !p.Suspend() {
 							p.Abort()
 							return
+						}
+						if werr == nil && p.rawOffload {
+							now := time.Now()
+							if winStart.IsZero() || now.Sub(winStart) > rawOffloadWindow {
+								winStart = now
+								winBytes = 0
+							}
+							winBytes += n
+							if winBytes >= rawOffloadBytes {
+								if hc, ok := dst.(*halfCloseConn); ok {
+									p.mu.Lock()
+									canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded
+									if canSwitch {
+										p.rawOffloaded.Store(true)
+										p.disableReplayLocked()
+									}
+									p.mu.Unlock()
+									if canSwitch {
+										rawTunnel, swErr := hc.SwitchSendToRaw()
+										if swErr != nil {
+											p.Abort()
+											return
+										}
+										dstRaw := unwrapRawWriteConn(rawTunnel)
+										pre, srcApp := unwrapRawReadConn(app)
+										if p.spliceRemainder(dstRaw, srcApp, pre, &p.upBytes, usage, remotePort, sniffer) {
+											p.mu.Lock()
+											p.upEnded = true
+											p.checkParkedLocked()
+											p.mu.Unlock()
+										}
+										return
+									}
+								}
+							}
 						}
 					}
 				}
@@ -1002,6 +1130,20 @@ dl:
 			case installed && total >= limit:
 				// The whole promised prefix arrived; a late EOF/error on the
 				// stream is irrelevant.
+			case !installed && errors.Is(err, ErrHalfCloseRawSwitch):
+				p.rawOffloaded.Store(true)
+				p.mu.Lock()
+				p.disableReplayLocked()
+				p.mu.Unlock()
+				left, rawSrc := unwrapRawReadConn(src)
+				appDst := unwrapRawWriteConn(app)
+				if p.spliceRemainder(appDst, rawSrc, left, &p.dlBytes, usage, remotePort, sniffer) {
+					p.mu.Lock()
+					p.dlEnded = true
+					p.checkParkedLocked()
+					p.mu.Unlock()
+				}
+				return
 			case !installed && err == io.EOF:
 				p.mu.Lock()
 				p.dlEnded = true

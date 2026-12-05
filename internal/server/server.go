@@ -142,6 +142,7 @@ func (s *Server) Start() {
 			TLSEngine:     s.config.TLSEngine,
 			ProxyProtocol: s.config.ProxyProtocol,
 			Raw:           s.config.Raw,
+			RawReplay:     s.config.RawReplay,
 			SO_RCVBUF:     s.config.SO_RCVBUF,
 			SO_SNDBUF:     s.config.SO_SNDBUF,
 		}

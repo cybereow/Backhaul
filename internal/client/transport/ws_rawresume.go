@@ -117,6 +117,7 @@ func (c *WsTransport) localDialerRawResumable(g *wsGeneration, tunnelCon *networ
 		if w := c.config.ResumeWindow; w != 0 {
 			swapper.SetResumeWindow(w)
 		}
+		swapper.EnableRawSpliceOffload()
 	}
 
 	c.rawSwapMu.Lock()

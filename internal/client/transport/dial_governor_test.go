@@ -1,0 +1,149 @@
+package transport
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/musix/backhaul/internal/utils/network"
+)
+
+func TestDialGovernorControlDownBlocksTunnelsAndProbes(t *testing.T) {
+	g := newDialGovernor(true, 8, 2, 0)
+	g.setControlDown(true)
+
+	if g.canStartTunnel(time.Now()) {
+		t.Fatal("expected canStartTunnel=false while control is down")
+	}
+	if _, _, ok := g.acquire(context.Background(), dialKindTunnel, 200*time.Millisecond); ok {
+		t.Fatal("expected tunnel acquire to be rejected while control is down")
+	}
+	if _, _, ok := g.acquire(context.Background(), dialKindProbe, 200*time.Millisecond); ok {
+		t.Fatal("expected probe acquire to be rejected while control is down")
+	}
+
+	rel, _, ok := g.acquire(context.Background(), dialKindControl, 200*time.Millisecond)
+	if !ok {
+		t.Fatal("expected control dial to still acquire while controlDown is set")
+	}
+	rel()
+
+	g.setControlDown(false)
+	if !g.canStartTunnel(time.Now()) {
+		t.Fatal("expected canStartTunnel=true after control is back up")
+	}
+}
+
+func TestDialGovernorAutoCliffSafeBoundsAndExplicitMaxDialRate(t *testing.T) {
+	// Auto mode: 1 endpoint -> browser-safe maxCwnd <= 4, maxRate <= 6.0 dials/sec
+	g1 := newDialGovernor(true, 16, 1, 0)
+	if g1.maxCwnd > 4 || g1.maxRate > 6.0 {
+		t.Fatalf("1-endpoint auto bounds too high: maxCwnd=%v maxRate=%v", g1.maxCwnd, g1.maxRate)
+	}
+	for i := 0; i < 20; i++ {
+		g1.onSuccess(time.Now(), 50*time.Millisecond)
+	}
+	if g1.cwnd > g1.maxCwnd || g1.currentRate > g1.maxRate {
+		t.Fatalf("cwnd/rate exceeded auto bounds: cwnd=%v rate=%v", g1.cwnd, g1.currentRate)
+	}
+
+	// Explicit max_dial_rate overrides auto ceiling
+	g2 := newDialGovernor(true, 16, 1, 12.0)
+	if g2.maxRate != 12.0 || g2.maxCwnd != 12.0 {
+		t.Fatalf("explicit max_dial_rate=12 bounds: maxCwnd=%v maxRate=%v", g2.maxCwnd, g2.maxRate)
+	}
+}
+
+func TestDialGovernorEarlyRTTCongestionAndCliffLowering(t *testing.T) {
+	g := newDialGovernor(true, 8, 2, 0)
+	now := time.Now()
+
+	for i := 0; i < 6; i++ {
+		g.onSuccess(now, 80*time.Millisecond)
+	}
+	g.mu.Lock()
+	if g.cwnd != 4.0 {
+		t.Fatalf("cwnd = %v, want 4.0 (2-endpoint auto ceiling)", g.cwnd)
+	}
+	g.mu.Unlock()
+
+	// Moderate loaded-latency RTT (e.g. 350ms vs 80ms) must NOT trigger cwnd/rate reduction.
+	g.onSuccess(now.Add(500*time.Millisecond), 350*time.Millisecond)
+	g.mu.Lock()
+	if g.cwnd != 4.0 {
+		t.Fatalf("moderate loaded RTT should not cut cwnd: got %v, want 4.0", g.cwnd)
+	}
+	g.mu.Unlock()
+
+	// Severe RTT inflation (> 4*80ms and > +500ms -> 700ms) gently cuts cwnd & sets ssthresh,
+	// and never crushes currentRate below half of initRate even across repeated spikes.
+	for i := 0; i < 10; i++ {
+		g.onSuccess(now.Add(time.Duration(i+1)*time.Second), 700*time.Millisecond)
+	}
+	g.mu.Lock()
+	if g.cwnd > 3.0 || g.cwnd < 2.0 || g.ssthresh != g.cwnd {
+		t.Fatalf("after severe RTT spike: cwnd=%v ssthresh=%v, want in [2.0, 3.0] and equal", g.cwnd, g.ssthresh)
+	}
+	if g.currentRate < g.initRate*0.5 {
+		t.Fatalf("currentRate=%v dropped below initRate*0.5 (%v) on successful dials", g.currentRate, g.initRate*0.5)
+	}
+	g.mu.Unlock()
+
+	// Failure lowers maxRate ceiling so it does not walk back off the same cliff.
+	prevMaxRate := g.maxRate
+	err502 := &network.DialHTTPError{StatusCode: 502, Err: errors.New("unexpected HTTP response status: 502")}
+	g.onFailure(now.Add(2*time.Second), err502)
+	g.mu.Lock()
+	if g.maxRate >= prevMaxRate {
+		t.Fatalf("expected maxRate to lower after failure: got %v, prev %v", g.maxRate, prevMaxRate)
+	}
+	g.mu.Unlock()
+}
+
+func TestDialGovernorDeduplicatesFailuresHonorsRetryAfterAndSingleProbes(t *testing.T) {
+	g := newDialGovernor(true, 8, 2, 0)
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		g.onSuccess(now, 50*time.Millisecond)
+	}
+
+	err502 := &network.DialHTTPError{StatusCode: 502, Err: errors.New("unexpected HTTP response status: 502")}
+	g.onFailure(now, err502)
+	g.onFailure(now.Add(100*time.Millisecond), err502)
+	g.onFailure(now.Add(200*time.Millisecond), err502)
+
+	g.mu.Lock()
+	if g.failures != 1 {
+		t.Fatalf("failures = %d, want 1 (deduplicated)", g.failures)
+	}
+	if g.cwnd != 1.0 {
+		t.Fatalf("cwnd=%v, want 1.0", g.cwnd)
+	}
+	g.backoffUntil = time.Now().Add(-time.Millisecond)
+	g.mu.Unlock()
+
+	rel1, isProbe1, ok1 := g.acquire(context.Background(), dialKindTunnel, time.Second)
+	if !ok1 || !isProbe1 {
+		t.Fatalf("expected first probe acquire to succeed (ok=%v, isProbe=%v)", ok1, isProbe1)
+	}
+	if _, _, ok2 := g.acquire(context.Background(), dialKindTunnel, 50*time.Millisecond); ok2 {
+		t.Fatal("expected second concurrent dial to be blocked during single probe")
+	}
+	rel1()
+	g.onSuccess(time.Now(), 50*time.Millisecond)
+	if g.failing() {
+		t.Fatal("expected failing()=false after probe success")
+	}
+
+	err429 := &network.DialHTTPError{StatusCode: 429, RetryAfter: 12 * time.Second, Err: errors.New("unexpected HTTP response status: 429")}
+	wait := g.onFailure(time.Now().Add(2*time.Second), err429)
+	if wait < 11900*time.Millisecond {
+		t.Fatalf("wait with Retry-After=12s = %v, want >= 11.9s", wait)
+	}
+
+	err503 := &network.DialHTTPError{StatusCode: 503, Err: errors.New("unexpected HTTP response status: 503")}
+	if !isRateOrTimeoutErr(err503) {
+		t.Fatal("expected HTTP 503 to be recognized as a rate/congestion signal")
+	}
+}

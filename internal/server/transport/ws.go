@@ -3,6 +3,8 @@ package transport
 import (
 	"context"
 	"fmt"
+	"math"
+	"math/rand"
 	"net"
 	"net/http"
 	"runtime"
@@ -17,6 +19,7 @@ import (
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/handlers"
 	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/musix/backhaul/internal/utils/proclimits"
 	"github.com/musix/backhaul/internal/web"
 
 	"github.com/sirupsen/logrus"
@@ -63,8 +66,16 @@ type WsTransport struct {
 	rawFlows, framedFlows atomic.Int64
 	// flows holds the raw flows that can be moved, by id. moves counts completed
 	// moves, for diagnostics and tests.
-	flows sync.Map
-	moves atomic.Int64
+	flows      sync.Map
+	moves      atomic.Int64
+	retireMu   sync.Mutex
+	lastRetire time.Time
+
+	memLimit    int64
+	memLimitSet atomic.Bool
+	memMu       sync.Mutex
+	lastMemAt   time.Time
+	lastMemUsed int64
 }
 
 type WsConfig struct {
@@ -91,6 +102,7 @@ type WsConfig struct {
 	MaxConnAge    time.Duration // idle pool connections are replaced at this age (0 = never); see RotationPlan
 	ResumeWindow  time.Duration // how long a resumable raw flow waits for a fresh tunnel after an unannounced drop (0 = default 30s, <0 = off)
 	Raw           bool          // use raw flows (see handlers.RawFlowPrefix) while the path is verified to carry them; framed otherwise
+	RawReplay     string        // "auto" (default), "always", or "off"
 	RawProbeTTL   time.Duration // how long a successful probe is trusted (0 = default)
 	SO_RCVBUF     int
 	SO_SNDBUF     int
@@ -332,6 +344,7 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 	// Reader: a worker of the generation, so Restart waits for it; the generation
 	// closing the socket is what wakes its read.
 	g.start(func() {
+		defer close(messageChan)
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
@@ -368,6 +381,10 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 			err := utils.WriteControlSignal(conn, utils.SG_Chan)
 			if err != nil {
 				s.logger.Error("failed to send request new connection signal. ", err)
+				select {
+				case reqNewConn <- struct{}{}:
+				default:
+				}
 				go s.onControlLost(g, conn)
 				return
 			}
@@ -384,7 +401,7 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 
 		case msg, ok := <-messageChan:
 			if !ok {
-				s.logger.Error("channel closed, likely due to an error in WebSocket read")
+				s.logger.Debug("control channel reader ended, exiting channelHandler")
 				return
 			}
 			switch msg {
@@ -402,6 +419,73 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 				s.requestRestart()
 				return
 			}
+		}
+	}
+}
+
+// socketMemoryBudget computes dynamic per-socket TCP receive window clamp and
+// send-queue low-water mark directly from live cgroup memory headroom and active
+// socket count. When memory usage is under half of the container limit (no
+// memory pressure), sendLowat stays 0 so lingering idle flows never starve
+// splice(2); under actual memory pressure both directions tighten proportionally.
+func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sendLowat int) {
+	if memLimit <= 0 {
+		return 0, 0
+	}
+	avail := memLimit - memUsed
+	if avail < 0 {
+		avail = 0
+	}
+	sockets := max(2, liveSockets)
+	const tcpMinWindow = 64 << 10 // Linux TCP minimum viable window floor
+	clampVal := func(v int64) int {
+		if v < tcpMinWindow {
+			v = tcpMinWindow
+		}
+		if maxCap := memLimit / 2; v > maxCap {
+			v = maxCap
+		}
+		if v > math.MaxInt32 {
+			v = math.MaxInt32
+		}
+		return int(v)
+	}
+	if memUsed <= memLimit/2 {
+		return clampVal(avail / int64(sockets)), 0
+	}
+	perDir := clampVal(avail / int64(sockets) / 2)
+	return perDir, perDir
+}
+
+func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
+	if !s.memLimitSet.Load() {
+		s.memMu.Lock()
+		if !s.memLimitSet.Load() {
+			s.memLimit = proclimits.Read().Memory
+			s.memLimitSet.Store(true)
+			if s.memLimit > 0 {
+				s.logger.Infof("container memory limit detected (%d MB): sizing active ws flow TCP buffers from live cgroup usage", s.memLimit>>20)
+			}
+		}
+		s.memMu.Unlock()
+	}
+	if s.memLimit <= 0 {
+		return
+	}
+	s.memMu.Lock()
+	now := time.Now()
+	if s.lastMemAt.IsZero() || now.Sub(s.lastMemAt) >= 200*time.Millisecond {
+		s.lastMemUsed = proclimits.MemoryUsage()
+		s.lastMemAt = now
+	}
+	used := s.lastMemUsed
+	s.memMu.Unlock()
+
+	activeSockets := max(2, int(atomic.LoadInt32(&s.activeFlows))*2)
+	rcvClamp, sendLowat := socketMemoryBudget(s.memLimit, used, activeSockets)
+	for _, c := range conns {
+		if c != nil {
+			network.ClampContainerSocket(c, rcvClamp, sendLowat)
 		}
 	}
 }
@@ -562,11 +646,23 @@ func (s *WsTransport) tunnelListener() {
 					rawOK:   strings.HasPrefix(r.URL.Path, basePath+handlers.RawTunnelSuffix),
 					born:    time.Now(),
 				}
+				queued := false
 				select {
 				case tunnelCh <- wsConn:
-					g.start(func() { s.keepAlive(&wsConn) })
-					s.logger.Debugf("websocket connection accepted from %s", conn.RemoteAddr().String())
+					queued = true
 				default:
+					if s.pruneRetiredTunnels(g, tunnelCh) > 0 {
+						select {
+						case tunnelCh <- wsConn:
+							queued = true
+						default:
+						}
+					}
+				}
+				if queued {
+					g.start(func() { s.keepAlive(g, &wsConn) })
+					s.logger.Debugf("websocket connection accepted from %s", conn.RemoteAddr().String())
+				} else {
 					s.logger.Warnf("websocket tunnel channel is full, closing connection from %s", conn.RemoteAddr().String())
 					conn.Close()
 					g.release(conn)
@@ -937,11 +1033,11 @@ func (s *WsTransport) handleLoop() {
 					var raw3ID uint64
 					var raw3Grant *handlers.ReplayGrant
 					flowID := ""
-					if useRaw && wantResume && caps&handlers.CapRawReplay != 0 {
+					useRaw3 := useRaw && wantResume && s.config.RawReplay != "off" && s.config.ResumeWindow >= 0 && caps&handlers.CapRawReplay != 0
+					allowOffload := useRaw3 && s.config.RawReplay != "always" && caps&handlers.CapRawSpliceOffload != 0
+					if useRaw3 {
 						raw3ID = newFlowID()
-						if s.config.ResumeWindow >= 0 {
-							raw3Grant = handlers.DefaultReplayBudget.Open(false)
-						}
+						raw3Grant = handlers.DefaultReplayBudget.Open(false)
 						if raw3Grant != nil {
 							open = handlers.RawFlowReplayPrefix + formatRawFlowID(raw3ID) + "|" + open
 						} else {
@@ -999,10 +1095,11 @@ func (s *WsTransport) handleLoop() {
 					tunnelConn, userConn, bornAt := tunnelConnection.conn, localConn.conn, tunnelConnection.born
 					remoteTarget := localConn.remoteAddr
 					atomic.AddInt32(&s.activeFlows, 1)
+					s.clampActiveFlowSockets(tunnelConn.NetConn(), userConn)
 					if !g.start(func() {
 						defer atomic.AddInt32(&s.activeFlows, -1)
 						if raw3ID != 0 {
-							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant)
+							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant, allowOffload)
 							return
 						}
 						defer g.release(tunnelConn)
@@ -1107,6 +1204,29 @@ const rotateReplaceWait = 5 * time.Second
 // for the final close, never while waiting, so a flow arriving meanwhile is not
 // held up; once it holds the lock the keepAlive can never touch the connection.
 func (s *WsTransport) retireIdleTunnel(ctx context.Context, tunnelCh chan TunnelChannel, reqCh chan struct{}, conn *TunnelChannel) bool {
+	// Pace idle connection retirements so a pool opened together never retires
+	// in lockstep and triggers a replacement dial burst on the client.
+	for {
+		s.retireMu.Lock()
+		wait := time.Until(s.lastRetire.Add(time.Second))
+		if wait <= 0 {
+			s.lastRetire = time.Now()
+			s.retireMu.Unlock()
+			break
+		}
+		s.retireMu.Unlock()
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-conn.ping:
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+	}
+
 	before := len(tunnelCh)
 	select {
 	case reqCh <- struct{}{}:
@@ -1144,7 +1264,38 @@ func (s *WsTransport) closeIdleTunnel(conn *TunnelChannel) bool {
 	return true
 }
 
-func (s *WsTransport) keepAlive(conn *TunnelChannel) {
+// pruneRetiredTunnels performs a single non-blocking pass over the currently
+// queued items in tunnelCh, discarding retired tombstones (and releasing them
+// from g) while requeueing live connections.
+func (s *WsTransport) pruneRetiredTunnels(g *wsGeneration, tunnelCh chan TunnelChannel) int {
+	n := len(tunnelCh)
+	pruned := 0
+	for i := 0; i < n; i++ {
+		select {
+		case tc := <-tunnelCh:
+			if tc.isRetired() {
+				if g != nil {
+					g.release(tc.conn)
+				}
+				pruned++
+				continue
+			}
+			select {
+			case tunnelCh <- tc:
+			default:
+				tc.conn.Close()
+				if g != nil {
+					g.release(tc.conn)
+				}
+			}
+		default:
+			return pruned
+		}
+	}
+	return pruned
+}
+
+func (s *WsTransport) keepAlive(g *wsGeneration, conn *TunnelChannel) {
 	ctx, tunnelCh, reqCh := s.ctx, s.tunnelChannel, s.reqNewConnChan
 	// Jittered like the control channel heartbeat: a pool of idle connections
 	// all pinging on the same fixed period is a strong traffic fingerprint. The
@@ -1160,7 +1311,10 @@ func (s *WsTransport) keepAlive(conn *TunnelChannel) {
 	// times out. A nil channel (rotation disabled) blocks forever in the select.
 	var rotate <-chan time.Time
 	if s.config.MaxConnAge > 0 {
-		rotateTimer := time.NewTimer(rotateAge(s.config.MaxConnAge))
+		// Spread idle retirement uniformly across [0.55, 0.90] * MaxConnAge so
+		// connections opened together do not all retire in lockstep.
+		frac := 0.55 + rand.Float64()*0.35
+		rotateTimer := time.NewTimer(time.Duration(float64(s.config.MaxConnAge) * frac))
 		defer rotateTimer.Stop()
 		rotate = rotateTimer.C
 	}
@@ -1175,6 +1329,10 @@ func (s *WsTransport) keepAlive(conn *TunnelChannel) {
 			return
 		case <-rotate:
 			if s.retireIdleTunnel(ctx, tunnelCh, reqCh, conn) {
+				if g != nil {
+					g.release(conn.conn)
+				}
+				s.pruneRetiredTunnels(g, tunnelCh)
 				return
 			}
 			rotate = nil
@@ -1190,8 +1348,14 @@ func (s *WsTransport) keepAlive(conn *TunnelChannel) {
 			}
 
 			if err := conn.conn.WriteMessage(network.BinaryMessage, []byte{utils.SG_Ping}); err != nil {
-				conn.mu.Unlock()
+				if conn.retired != nil {
+					conn.retired.Store(true)
+				}
 				conn.conn.Close()
+				if g != nil {
+					g.release(conn.conn)
+				}
+				s.pruneRetiredTunnels(g, tunnelCh)
 				return
 			}
 			conn.mu.Unlock()

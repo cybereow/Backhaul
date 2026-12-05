@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/musix/backhaul/internal/utils"
@@ -71,7 +72,14 @@ func (s *WsTransport) runRawResumableFlow(
 	flowID uint64,
 	remoteAddr string,
 	grant *handlers.ReplayGrant,
+	allowOffload bool,
 ) {
+	var bulkCounted atomic.Bool
+	defer func() {
+		if bulkCounted.Load() {
+			s.bulkFlows.Add(-1)
+		}
+	}()
 	defer grant.Release()
 
 	left, raw := tunnelConn.Detach()
@@ -91,6 +99,15 @@ func (s *WsTransport) runRawResumableFlow(
 			return
 		}
 		sw.SetResumeWindow(s.config.ResumeWindow)
+		if allowOffload {
+			sw.EnableRawSpliceOffload()
+			sw.OnRawOffload(func() {
+				if bulkCounted.CompareAndSwap(false, true) {
+					s.bulkFlows.Add(1)
+					s.clampActiveFlowSockets(raw, userConn)
+				}
+			})
+		}
 	}
 
 	f := &rawResumableFlow{
@@ -137,6 +154,9 @@ func (s *WsTransport) rawRotateLoop(ctx context.Context, f *rawResumableFlow) {
 
 		if f.currentEpoch() != epoch {
 			continue
+		}
+		if f.sw.RawOffloaded() {
+			return
 		}
 
 		var err error
@@ -239,8 +259,9 @@ func (s *WsTransport) driveRawResume(ctx context.Context, f *rawResumableFlow) {
 
 		backoff := 50 * time.Millisecond
 		started := time.Now()
+		needReq := true
 		for attempt := 1; ; attempt++ {
-			err := s.resumeRawOnce(ctx, f)
+			err := s.resumeRawOnce(ctx, f, needReq)
 			if err == nil {
 				s.moves.Add(1)
 				s.logger.Debugf("raw flow %016x resumed after %v (%d attempt(s))", f.id, time.Since(started).Round(time.Millisecond), attempt)
@@ -251,6 +272,13 @@ func (s *WsTransport) driveRawResume(ctx context.Context, f *rawResumableFlow) {
 				return
 			}
 			s.logger.Debugf("raw flow %016x: resume attempt %d: %v", f.id, attempt, err)
+			maxBackoff := time.Second
+			if errors.Is(err, errNoTunnel) {
+				needReq = false
+				maxBackoff = 4 * time.Second
+			} else {
+				needReq = true
+			}
 			select {
 			case <-f.sw.DoneWait():
 				return
@@ -258,16 +286,19 @@ func (s *WsTransport) driveRawResume(ctx context.Context, f *rawResumableFlow) {
 				return
 			case <-time.After(backoff):
 			}
-			if backoff < time.Second {
+			if backoff < maxBackoff {
 				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
 			}
 		}
 	}
 }
 
-func (s *WsTransport) resumeRawOnce(ctx context.Context, f *rawResumableFlow) error {
+func (s *WsTransport) resumeRawOnce(ctx context.Context, f *rawResumableFlow, requestNew bool) error {
 	g := f.g
-	tc, err := s.claimRawTunnelWithGen(ctx, g, 2*time.Second)
+	tc, err := s.claimRawTunnelWithGenOpts(ctx, g, 2*time.Second, requestNew)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errNoTunnel, err)
 	}

@@ -27,10 +27,11 @@ import (
 // Every receiver-side violation is a protocol error: the stream is closed and
 // Read reports an error wrapping io.ErrUnexpectedEOF, never a clean io.EOF.
 const (
-	hcData  byte = 0x01
-	hcEnd   byte = 0x02
-	hcAbort byte = 0x03
-	hcAck   byte = 0x04
+	hcData      byte = 0x01
+	hcEnd       byte = 0x02
+	hcAbort     byte = 0x03
+	hcAck       byte = 0x04
+	hcRawSwitch byte = 0x05
 
 	hcHeaderLen = 3
 	// hcMaxData is chosen so that a full record is exactly 32768 bytes on the wire
@@ -65,6 +66,10 @@ const (
 
 // errHalfCloseAborted is what Read returns once the peer sent ABORT.
 var errHalfCloseAborted = errors.New("halfclose: peer aborted the stream")
+
+// ErrHalfCloseRawSwitch is returned by Read once the peer sends hcRawSwitch,
+// handing the underlying socket over to raw unframed streaming (e.g. splice(2)).
+var ErrHalfCloseRawSwitch = errors.New("halfclose: peer switched to raw stream")
 
 // hcBufPool holds header+payload scratch buffers: each record must reach the
 // smux stream in ONE Write call, which costs one copy of the payload.
@@ -103,7 +108,9 @@ type halfCloseConn struct {
 	mu          sync.Mutex
 	sendEnded   bool
 	sendAborted bool
+	sendRaw     bool
 	recvEnded   bool
+	recvRaw     bool
 	closed      bool  // Close called or stream failed; further I/O fails
 	wpoison     error // a record was cut short mid-write: framing is lost
 
@@ -226,6 +233,11 @@ func (c *halfCloseConn) readHeader() error {
 		}
 	case typ == hcAbort && length == 0:
 		c.fail(errHalfCloseAborted)
+	case typ == hcRawSwitch && length == 0:
+		c.rerr = ErrHalfCloseRawSwitch
+		c.mu.Lock()
+		c.recvRaw = true
+		c.mu.Unlock()
 	default:
 		c.fail(fmt.Errorf("halfclose: protocol error (type 0x%02x, length %d): %w", typ, length, io.ErrUnexpectedEOF))
 	}
@@ -332,7 +344,7 @@ func (c *halfCloseConn) SendAck(off uint64) error {
 	defer c.wmu.Unlock()
 	c.mu.Lock()
 	switch {
-	case c.closed || c.sendAborted:
+	case c.closed || c.sendAborted || c.sendRaw:
 		c.mu.Unlock()
 		return net.ErrClosed
 	case c.wpoison != nil:
@@ -420,7 +432,7 @@ func (c *halfCloseConn) sendErr() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case c.closed || c.sendEnded || c.sendAborted:
+	case c.closed || c.sendEnded || c.sendAborted || c.sendRaw:
 		return net.ErrClosed
 	case c.wpoison != nil:
 		return c.wpoison
@@ -428,7 +440,11 @@ func (c *halfCloseConn) sendErr() error {
 	return nil
 }
 
-// Write sends p as ceil(len(p)/32768) DATA records, each one stream Write.
+type recordWriter interface {
+	WriteRecord(hdr, payload []byte) (int, error)
+}
+
+// Write sends p as ceil(len(p)/32765) DATA records, each one stream Write.
 func (c *halfCloseConn) Write(p []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -437,6 +453,27 @@ func (c *halfCloseConn) Write(p []byte) (int, error) {
 	}
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if rw, ok := c.Conn.(recordWriter); ok {
+		var hdr [hcHeaderLen]byte
+		hdr[0] = hcData
+		done := 0
+		for done < len(p) {
+			n := min(len(p)-done, hcMaxData)
+			binary.BigEndian.PutUint16(hdr[1:], uint16(n))
+			w, err := rw.WriteRecord(hdr[:], p[done:done+n])
+			if err != nil {
+				err = c.writeErr(err)
+				if w > 0 {
+					c.mu.Lock()
+					c.wpoison = err
+					c.mu.Unlock()
+				}
+				return done, err
+			}
+			done += n
+		}
+		return done, nil
 	}
 	bp := hcBufPool.Get().(*[]byte)
 	// A failed Write may leave the buffer queued inside the stream's session (smux
@@ -474,6 +511,44 @@ func (c *halfCloseConn) Write(p []byte) (int, error) {
 	return done, nil
 }
 
+// RawConn returns the underlying net.Conn for direct raw/splice handoff.
+func (c *halfCloseConn) RawConn() net.Conn {
+	return c.Conn
+}
+
+// SwitchSendToRaw writes hcRawSwitch on the send side and transitions the send
+// direction to unframed raw bytes, returning the underlying net.Conn.
+func (c *halfCloseConn) SwitchSendToRaw() (net.Conn, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.mu.Lock()
+	switch {
+	case c.closed || c.sendEnded || c.sendAborted || c.sendRaw:
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	case c.wpoison != nil:
+		err := c.wpoison
+		c.mu.Unlock()
+		return nil, err
+	}
+	c.mu.Unlock()
+
+	w, err := c.Conn.Write([]byte{hcRawSwitch, 0, 0})
+	if err != nil {
+		err = c.writeErr(err)
+		if w > 0 {
+			c.mu.Lock()
+			c.wpoison = err
+			c.mu.Unlock()
+		}
+		return nil, err
+	}
+	c.mu.Lock()
+	c.sendRaw = true
+	c.mu.Unlock()
+	return c.Conn, nil
+}
+
 // CloseWrite sends END once (idempotent) and leaves the reverse direction
 // open. The stream is only closed when the receive side has already ended.
 func (c *halfCloseConn) CloseWrite() error {
@@ -483,6 +558,11 @@ func (c *halfCloseConn) CloseWrite() error {
 	switch {
 	case c.sendEnded:
 		c.mu.Unlock()
+		return nil
+	case c.sendRaw:
+		c.sendEnded = true
+		c.mu.Unlock()
+		closeWrite(c.Conn)
 		return nil
 	case c.closed || c.sendAborted:
 		c.mu.Unlock()
@@ -511,7 +591,7 @@ func (c *halfCloseConn) CloseWrite() error {
 // aborted or lost framing. The caller holds wmu.
 func (c *halfCloseConn) sendAbort() {
 	c.mu.Lock()
-	skip := c.sendEnded || c.sendAborted || c.wpoison != nil
+	skip := c.sendEnded || c.sendAborted || c.sendRaw || c.wpoison != nil
 	c.sendAborted = true
 	c.mu.Unlock()
 	if skip {

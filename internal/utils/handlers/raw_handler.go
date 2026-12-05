@@ -45,6 +45,9 @@ const (
 	// CapRawReplay: the client supports enveloped raw flows (RAW3) with
 	// make-before-break moves and unannounced-drop replay resume.
 	CapRawReplay = 1 << 1
+	// CapRawSpliceOffload: the client supports in-place hcRawSwitch handoff
+	// from enveloped RAW3 to a zero-copy raw/splice(2) stream for bulk flows.
+	CapRawSpliceOffload = 1 << 2
 )
 
 // Wire prefixes for enveloped resumable raw flows (RAW3).

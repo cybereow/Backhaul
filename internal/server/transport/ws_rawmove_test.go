@@ -711,3 +711,150 @@ func TestRaw3ConcurrentDownloadThenUploadBurst(t *testing.T) {
 		t.Fatalf("destination error: %v", v)
 	}
 }
+
+func TestRaw3HybridOffloadsBulkAndPreservesLightReplay(t *testing.T) {
+	const bulkBytes = 2 << 20 // 2 MiB (> 512 KiB offload threshold)
+
+	var destErr atomic.Value
+	dest := func(c net.Conn) {
+		defer c.Close()
+		var mode [1]byte
+		if _, err := io.ReadFull(c, mode[:]); err != nil {
+			destErr.CompareAndSwap(nil, fmt.Sprintf("read mode: %v", err))
+			return
+		}
+		switch mode[0] {
+		case 'p':
+			_, _ = c.Write([]byte{'p'})
+		case 'P':
+			var buf [32]byte
+			for {
+				if _, err := io.ReadFull(c, buf[:]); err != nil {
+					return
+				}
+				if _, err := c.Write(buf[:]); err != nil {
+					return
+				}
+			}
+		case 'D':
+			buf := make([]byte, 32<<10)
+			for i := range buf {
+				buf[i] = byte(i)
+			}
+			rem := bulkBytes
+			for rem > 0 {
+				n := min(rem, len(buf))
+				if _, err := c.Write(buf[:n]); err != nil {
+					destErr.CompareAndSwap(nil, fmt.Sprintf("bulk dl write: %v", err))
+					return
+				}
+				rem -= n
+			}
+		case 'U':
+			n, err := io.CopyN(io.Discard, c, bulkBytes)
+			if err != nil || n != bulkBytes {
+				destErr.CompareAndSwap(nil, fmt.Sprintf("bulk ul read (%d): %v", n, err))
+				return
+			}
+			_, _ = c.Write([]byte{'O'})
+		}
+	}
+
+	var proxy *cutProxy
+	addr, srv, _ := startWsE2EOpts(t, dest, e2eOpts{
+		raw:    true,
+		maxAge: 30 * time.Second,
+		pool:   6,
+		via: func(target string) string {
+			proxy = newCutProxy(t, target)
+			return proxy.Addr()
+		},
+	})
+
+	// 1. Start a light interactive ping flow and verify it survives an unannounced mid-flow cut.
+	lightConn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	require.NoError(t, err)
+	defer lightConn.Close()
+	_ = lightConn.SetDeadline(time.Now().Add(15 * time.Second))
+	_, err = lightConn.Write([]byte{'P'})
+	require.NoError(t, err)
+
+	var ping [32]byte
+	for i := range ping {
+		ping[i] = byte(i + 1)
+	}
+	for i := 0; i < 6; i++ {
+		if i == 3 {
+			proxy.killActive(true) // force unannounced TCP RST on the light flow's leg
+		}
+		_, err = lightConn.Write(ping[:])
+		require.NoError(t, err, "light flow write after cut")
+		var resp [32]byte
+		_, err = io.ReadFull(lightConn, resp[:])
+		require.NoError(t, err, "light flow read after cut")
+		require.Equal(t, ping, resp)
+		time.Sleep(40 * time.Millisecond)
+	}
+	require.GreaterOrEqual(t, srv.moves.Load(), int64(1), "light flow should have resumed via RAW3 replay")
+
+	// 2. Run concurrent bulk download + upload flows; they offload in-place to splice(2) cleanly.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 2; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+			if _, err := c.Write([]byte{'D'}); err != nil {
+				errs <- err
+				return
+			}
+			n, err := io.Copy(io.Discard, c)
+			if err != nil || n != bulkBytes {
+				errs <- fmt.Errorf("bulk dl got %d, err %v", n, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+			if _, err := c.Write([]byte{'U'}); err != nil {
+				errs <- err
+				return
+			}
+			buf := make([]byte, 32<<10)
+			rem := bulkBytes
+			for rem > 0 {
+				k := min(rem, len(buf))
+				if _, err := c.Write(buf[:k]); err != nil {
+					errs <- err
+					return
+				}
+				rem -= k
+			}
+			var ack [1]byte
+			if _, err := io.ReadFull(c, ack[:]); err != nil || ack[0] != 'O' {
+				errs <- fmt.Errorf("bulk ul ack: %v (%q)", err, ack[0])
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	if v := destErr.Load(); v != nil {
+		t.Fatalf("destination error: %v", v)
+	}
+}

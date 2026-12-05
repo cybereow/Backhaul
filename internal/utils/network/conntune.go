@@ -22,15 +22,47 @@ func TuneConnForce(conn net.Conn, rcvBuf, sndBuf int, nodelay bool, keepAlive ti
 	tuneConn(conn, rcvBuf, sndBuf, nodelay, keepAlive, true)
 }
 
-func tuneConn(conn net.Conn, rcvBuf, sndBuf int, nodelay bool, keepAlive time.Duration, forceOnly bool) {
+func unwrapTuneTCPConn(conn net.Conn) (*net.TCPConn, bool) {
 	for {
-		w, ok := conn.(interface{ NetConn() net.Conn })
-		if !ok {
-			break
+		switch w := conn.(type) {
+		case interface{ NetConn() net.Conn }:
+			conn = w.NetConn()
+		case interface{ UnderlyingConn() net.Conn }:
+			conn = w.UnderlyingConn()
+		default:
+			tcp, ok := conn.(*net.TCPConn)
+			return tcp, ok
 		}
-		conn = w.NetConn()
 	}
-	tcp, ok := conn.(*net.TCPConn)
+}
+
+// ClampContainerSocket bounds both receive (TCP_WINDOW_CLAMP) and unsent send
+// (TCP_NOTSENT_LOWAT) kernel buffers without disabling Linux TCP autotuning or
+// requiring CAP_NET_ADMIN.
+func ClampContainerSocket(conn net.Conn, rcvWindow, notSentLowat int) {
+	if rcvWindow <= 0 && notSentLowat <= 0 {
+		return
+	}
+	tcp, ok := unwrapTuneTCPConn(conn)
+	if !ok {
+		return
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return
+	}
+	_ = raw.Control(func(fd uintptr) {
+		if rcvWindow > 0 {
+			_ = setWindowClamp(int(fd), rcvWindow)
+		}
+		if notSentLowat > 0 {
+			_ = setNotSentLowat(int(fd), notSentLowat)
+		}
+	})
+}
+
+func tuneConn(conn net.Conn, rcvBuf, sndBuf int, nodelay bool, keepAlive time.Duration, forceOnly bool) {
+	tcp, ok := unwrapTuneTCPConn(conn)
 	if !ok {
 		return
 	}

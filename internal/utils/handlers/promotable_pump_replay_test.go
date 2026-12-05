@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -316,4 +317,125 @@ func TestIdleFlowGivesItsGrowthBack(t *testing.T) {
 	go u.Write(again)
 	readExact(t, B.user, len(again))
 	waitReplayEmpty(t, p, "sender after the second transfer")
+}
+
+func TestRawOffloadPropagatesToReverseDirectionAndFiresCallbackOnce(t *testing.T) {
+	ctx, _ := testCtx(t)
+	a0, b0 := tunnelPair(t, true)
+	ua, appA := tcpConnPair(t)
+	ub, appB := tcpConnPair(t)
+
+	pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+	pB := NewPromotablePump(ctx, false, appB, b0, testLogger(), testUsage(t), 0, false)
+	if err := pA.EnableReplay(256 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := pB.EnableReplay(256 << 10); err != nil {
+		t.Fatal(err)
+	}
+	pA.EnableRawSpliceOffload()
+	pB.EnableRawSpliceOffload()
+
+	var callsA, callsB atomic.Int32
+	pA.OnRawOffload(func() { callsA.Add(1) })
+	pB.OnRawOffload(func() { callsB.Add(1) })
+	pA.Start()
+	pB.Start()
+
+	bulk := genPayload(2 << 20)
+	go ua.Write(bulk)
+	if got := readExact(t, ub, len(bulk)); !bytes.Equal(got, bulk) {
+		t.Fatal("forward bulk payload differs")
+	}
+
+	// Reverse direction should now offload on its next write without firing callback twice.
+	rev := []byte("reverse-after-offload")
+	if _, err := ub.Write(rev); err != nil {
+		t.Fatalf("reverse write: %v", err)
+	}
+	if got := readExact(t, ua, len(rev)); !bytes.Equal(got, rev) {
+		t.Fatalf("reverse payload = %q, want %q", got, rev)
+	}
+
+	if !pA.RawOffloaded() || !pB.RawOffloaded() {
+		t.Fatalf("expected both sides rawOffloaded, got A=%v B=%v", pA.RawOffloaded(), pB.RawOffloaded())
+	}
+	if callsA.Load() != 1 || callsB.Load() != 1 {
+		t.Fatalf("OnRawOffload calls = (%d, %d), want (1, 1)", callsA.Load(), callsB.Load())
+	}
+}
+
+func TestRawOffloadOnReplaySaturationRequiresPeerAck(t *testing.T) {
+	const limit = 256 << 10
+
+	t.Run("stalled without peer ACK does not offload", func(t *testing.T) {
+		ctx, _ := testCtx(t)
+		a0, b0 := tunnelPair(t, true)
+		ua, appA := tcpConnPair(t)
+		pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+		if err := pA.EnableReplay(limit); err != nil {
+			t.Fatal(err)
+		}
+		pA.SetReplayGrower(func(cur int) int { return cur })
+		pA.EnableRawSpliceOffload()
+		pA.Start()
+
+		// Drain b0 without sending ACKs so firstOffset stays 0.
+		go func() {
+			buf := make([]byte, 32<<10)
+			for {
+				if _, err := b0.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		go ua.Write(genPayload(300 << 10))
+		time.Sleep(50 * time.Millisecond)
+		if pA.RawOffloaded() {
+			t.Fatal("stalled unacked flow offloaded unexpectedly")
+		}
+	})
+
+	t.Run("live peer ACK then ring saturation offloads below 1 MiB", func(t *testing.T) {
+		ctx, _ := testCtx(t)
+		a0, b0 := tunnelPair(t, true)
+		ua, appA := tcpConnPair(t)
+		pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+		if err := pA.EnableReplay(limit); err != nil {
+			t.Fatal(err)
+		}
+		pA.SetReplayGrower(func(cur int) int { return cur })
+		pA.EnableRawSpliceOffload()
+		pA.Start()
+
+		go func() {
+			buf := make([]byte, 32<<10)
+			for {
+				if _, err := b0.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+
+		// Send initial 64 KiB and ACK it so firstOffset > 0.
+		go ua.Write(genPayload(64 << 10))
+		time.Sleep(20 * time.Millisecond)
+		_ = b0.(ackConn).SendAck(64 << 10)
+		time.Sleep(20 * time.Millisecond)
+
+		// Now saturate the 256 KiB ring (< 1 MiB total), wait past replayGrowAfter (3ms), then ACK.
+		go ua.Write(genPayload(350 << 10))
+		time.Sleep(30 * time.Millisecond)
+		_ = b0.(ackConn).SendAck(300 << 10)
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if pA.RawOffloaded() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("expected flow to offload after replay ring saturation on live ACKed path")
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/musix/backhaul/internal/utils"
@@ -73,6 +74,12 @@ func (s *WsTransport) runRawResumableFlow(
 	grant *handlers.ReplayGrant,
 	allowOffload bool,
 ) {
+	var bulkCounted atomic.Bool
+	defer func() {
+		if bulkCounted.Load() {
+			s.bulkFlows.Add(-1)
+		}
+	}()
 	defer grant.Release()
 
 	left, raw := tunnelConn.Detach()
@@ -94,6 +101,12 @@ func (s *WsTransport) runRawResumableFlow(
 		sw.SetResumeWindow(s.config.ResumeWindow)
 		if allowOffload {
 			sw.EnableRawSpliceOffload()
+			sw.OnRawOffload(func() {
+				if bulkCounted.CompareAndSwap(false, true) {
+					s.bulkFlows.Add(1)
+					s.clampActiveFlowSockets(raw, userConn)
+				}
+			})
 		}
 	}
 

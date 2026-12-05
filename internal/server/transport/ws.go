@@ -56,6 +56,7 @@ type WsTransport struct {
 	// connection. They are independent of the control channel, so they are what
 	// a missing control channel must not tear down.
 	activeFlows   int32
+	bulkFlows     atomic.Int32
 	fallbackProxy http.Handler
 	// rawOKAt / rawBadAt are the times (UnixNano) of the last probe that showed
 	// raw flows get through, and of the last that showed they do not; rawCaps is
@@ -225,6 +226,7 @@ func (s *WsTransport) Restart() {
 	s.usageMonitor = web.NewDataStore(fmt.Sprintf(":%v", s.config.WebPort), g.ctx, s.config.SnifferLog, s.config.Sniffer, &s.config.TunnelStatus, s.logger)
 	s.config.TunnelStatus = ""
 	atomic.StoreInt32(&s.activeFlows, 0)
+	s.bulkFlows.Store(0)
 
 	s.Start()
 }
@@ -481,8 +483,13 @@ func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
 	used := s.lastMemUsed
 	s.memMu.Unlock()
 
-	activeSockets := max(2, int(atomic.LoadInt32(&s.activeFlows))*2)
-	rcvClamp, sendLowat := socketMemoryBudget(s.memLimit, used, activeSockets)
+	var liveSockets int
+	if used <= s.memLimit/2 {
+		liveSockets = max(2, (int(s.bulkFlows.Load())+1)*2)
+	} else {
+		liveSockets = max(2, int(atomic.LoadInt32(&s.activeFlows))*2)
+	}
+	rcvClamp, sendLowat := socketMemoryBudget(s.memLimit, used, liveSockets)
 	for _, c := range conns {
 		if c != nil {
 			network.ClampContainerSocket(c, rcvClamp, sendLowat)

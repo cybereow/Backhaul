@@ -147,3 +147,27 @@ func TestDialGovernorDeduplicatesFailuresHonorsRetryAfterAndSingleProbes(t *test
 		t.Fatal("expected HTTP 503 to be recognized as a rate/congestion signal")
 	}
 }
+
+func TestDialGovernorConcurrentFailuresDebounceRateReduction(t *testing.T) {
+	g := newDialGovernor(true, 16, 1, 0)
+	err503 := &network.DialHTTPError{StatusCode: 503, Err: errors.New("unexpected HTTP response status: 503")}
+	now := time.Now()
+
+	initRate := g.currentRate
+	initMaxRate := g.maxRate
+
+	g.onFailure(now, err503)
+	rateAfterOne := g.currentRate
+	maxRateAfterOne := g.maxRate
+
+	g.onFailure(now.Add(10*time.Millisecond), err503)
+	g.onFailure(now.Add(20*time.Millisecond), err503)
+
+	if g.failures != 1 {
+		t.Fatalf("failures = %d, want 1", g.failures)
+	}
+	if g.currentRate != rateAfterOne || g.maxRate != maxRateAfterOne {
+		t.Fatalf("concurrent failures within 1s reduced rate again: got (%v, %v), want (%v, %v) (init was %v, %v)",
+			g.currentRate, g.maxRate, rateAfterOne, maxRateAfterOne, initRate, initMaxRate)
+	}
+}

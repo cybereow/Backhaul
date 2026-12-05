@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/musix/backhaul/internal/utils/handlers"
@@ -33,6 +35,9 @@ func (c *WsTransport) rawProbeLoop() {
 		interval = defaultRawProbeInterval
 	}
 	baseRetry := interval / 6
+	if c.config.RetryInterval > 0 && c.config.RetryInterval < baseRetry {
+		baseRetry = c.config.RetryInterval
+	}
 	if baseRetry < 50*time.Millisecond {
 		baseRetry = 50 * time.Millisecond
 	}
@@ -52,6 +57,7 @@ func (c *WsTransport) rawProbeLoop() {
 			wait = min(interval, 15*time.Second)
 			continue
 		}
+		wasFirst := firstRound
 		firstRound = false
 		// Every entry point is probed: the verdict is per entry point, since two
 		// of them can lead through different CDNs.
@@ -60,7 +66,12 @@ func (c *WsTransport) rawProbeLoop() {
 			err := c.rawProbeOnce(ctx, idx)
 			switch {
 			case err == nil:
+				wasOK := c.rawVerified(idx)
 				c.setRawOK(idx, time.Now())
+				if !wasFirst && !wasOK && c.gov.canStartTunnel(time.Now()) &&
+					int(atomic.LoadInt32(&c.poolConnections))+int(atomic.LoadInt32(&c.pendingDials)) < c.config.ConnPoolSize {
+					c.gen.start(c.tunnelDialer)
+				}
 			case errors.Is(err, errRawProbeUnsupported):
 				c.setRawOK(idx, time.Time{})
 				c.logger.Debugf("the server does not answer raw probes: %v", err)
@@ -86,6 +97,7 @@ func (c *WsTransport) rawProbeLoop() {
 			fails++
 			shift := min(fails-1, 4)
 			wait = min(baseRetry<<shift, maxRetry)
+			wait = min(maxRetry, max(wait, c.gov.retryWait(0, time.Now())))
 		}
 	}
 }
@@ -151,6 +163,39 @@ func (c *WsTransport) rawVerified(idx int) bool {
 // errRawProbeUnsupported: the server does not know the probe path or message.
 var errRawProbeUnsupported = errors.New("raw probe not supported by the server")
 
+// isRawProbeUnsupportedHTTP reports whether err is a permanent HTTP rejection
+// indicating the server does not support the raw probe endpoint (as opposed to
+// transient 429/500/502/503/504 edge/origin errors).
+func isRawProbeUnsupportedHTTP(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *network.DialHTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusBadRequest,
+			http.StatusUnauthorized,
+			http.StatusForbidden,
+			http.StatusNotFound,
+			http.StatusMethodNotAllowed,
+			http.StatusNotImplemented:
+			return true
+		default:
+			return false
+		}
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "unexpected HTTP response status") {
+		return false
+	}
+	for _, transient := range []string{"429", "500", "502", "503", "504"} {
+		if strings.Contains(msg, transient) {
+			return false
+		}
+	}
+	return true
+}
+
 // rawProbeOnce runs one probe: upgrade, wait for the message that turns the
 // connection raw, and echo the server's payload back, with this client's
 // capabilities after it.
@@ -169,7 +214,7 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	releaseGov()
 	if err != nil {
-		if strings.Contains(err.Error(), "unexpected HTTP response status") {
+		if isRawProbeUnsupportedHTTP(err) {
 			c.gov.cancelProbe(isProbe)
 			return fmt.Errorf("%w: %v", errRawProbeUnsupported, err)
 		}

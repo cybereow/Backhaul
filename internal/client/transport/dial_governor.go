@@ -311,14 +311,13 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 	defer g.mu.Unlock()
 
 	g.probing = false
-	if g.cwnd > 1.0 {
-		g.ssthresh = max(1.0, g.cwnd*0.5)
-	}
-	g.cwnd = 1.0
-	g.currentRate = max(0.5, g.currentRate*0.5)
-	g.maxRate = max(1.0, min(g.maxRate, g.currentRate*2.0))
-
 	if g.lastFailAt.IsZero() || now.Sub(g.lastFailAt) >= time.Second {
+		if g.cwnd > 1.0 {
+			g.ssthresh = max(1.0, g.cwnd*0.5)
+		}
+		g.cwnd = 1.0
+		g.currentRate = max(0.5, g.currentRate*0.5)
+		g.maxRate = max(1.0, min(g.maxRate, g.currentRate*2.0))
 		g.failures++
 		g.lastFailAt = now
 	}

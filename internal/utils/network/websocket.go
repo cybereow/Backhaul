@@ -39,10 +39,14 @@ func (b *bufferedConn) UnderlyingConn() net.Conn { return b.Conn }
 
 type WebSocketConn struct {
 	net.Conn
-	state   ws.State
-	reader  *wsutil.Reader
-	writer  *wsutil.Writer
-	writeMu sync.Mutex
+	state       ws.State
+	reader      *wsutil.Reader
+	writer      *wsutil.Writer
+	writeMu     sync.Mutex
+	pongMu      sync.Mutex
+	pongQueue   [][]byte
+	pongRunning bool
+	pongClosed  bool
 }
 
 // wsReadBufferSize is the size of the read buffer placed in front of the socket.
@@ -108,7 +112,7 @@ func NewWebSocketConn(conn net.Conn, state ws.State, br *bufio.Reader) *WebSocke
 			return err
 		}
 		if hdr.OpCode == ws.OpPing {
-			return wsConn.sendPongBestEffort(payload)
+			wsConn.enqueuePong(payload)
 		}
 		return nil
 	}
@@ -148,14 +152,12 @@ func (c *WebSocketConn) NextReader() (int, io.Reader, error) {
 		}
 		if hdr.OpCode == ws.OpPing {
 			// RFC 6455 §5.5.3: Pong MUST echo the application data from the Ping.
-			// Read payload before acquiring the write lock (control frames ≤ 125 B).
+			// Read payload and queue an async Pong so the reader never blocks on writeMu.
 			payload, err := io.ReadAll(c.reader)
 			if err != nil {
 				return 0, nil, err
 			}
-			if err := c.sendPongBestEffort(payload); err != nil {
-				return 0, nil, err
-			}
+			c.enqueuePong(payload)
 			continue
 		}
 		if hdr.OpCode == ws.OpPong {
@@ -202,20 +204,82 @@ func (c *WebSocketConn) Detach() ([]byte, net.Conn) {
 		}
 		conn = u.UnderlyingConn()
 	}
+	c.pongMu.Lock()
+	c.pongClosed = true
+	c.pongQueue = nil
+	c.pongMu.Unlock()
+
+	c.writeMu.Lock()
 	c.writer = nil
+	c.writeMu.Unlock()
 	c.reader = nil
 	return left, conn
 }
 
-func (c *WebSocketConn) sendPongBestEffort(payload []byte) error {
-	if !c.writeMu.TryLock() {
-		return nil
+func (c *WebSocketConn) Close() error {
+	c.pongMu.Lock()
+	c.pongClosed = true
+	c.pongQueue = nil
+	c.pongMu.Unlock()
+	return c.Conn.Close()
+}
+
+const maxQueuedPongs = 256
+
+func (c *WebSocketConn) enqueuePong(payload []byte) {
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+
+	c.pongMu.Lock()
+	if c.pongClosed {
+		c.pongMu.Unlock()
+		return
 	}
-	defer c.writeMu.Unlock()
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(streamCloseTimeout))
-	err := wsutil.WriteMessage(c.Conn, c.state, ws.OpPong, payload)
-	_ = c.Conn.SetWriteDeadline(time.Time{})
-	return err
+	if len(c.pongQueue) >= maxQueuedPongs {
+		c.pongQueue = append(c.pongQueue[1:], cp)
+	} else {
+		c.pongQueue = append(c.pongQueue, cp)
+	}
+	if !c.pongRunning {
+		c.pongRunning = true
+		go c.drainPongs()
+	}
+	c.pongMu.Unlock()
+}
+
+func (c *WebSocketConn) drainPongs() {
+	for {
+		c.pongMu.Lock()
+		if c.pongClosed || len(c.pongQueue) == 0 {
+			c.pongQueue = nil
+			c.pongRunning = false
+			c.pongMu.Unlock()
+			return
+		}
+		payload := c.pongQueue[0]
+		c.pongQueue[0] = nil
+		c.pongQueue = c.pongQueue[1:]
+		c.pongMu.Unlock()
+
+		c.writeMu.Lock()
+		if c.writer == nil {
+			c.writeMu.Unlock()
+			c.pongMu.Lock()
+			c.pongQueue = nil
+			c.pongRunning = false
+			c.pongMu.Unlock()
+			return
+		}
+		err := wsutil.WriteMessage(c.Conn, c.state, ws.OpPong, payload)
+		c.writeMu.Unlock()
+		if err != nil {
+			c.pongMu.Lock()
+			c.pongQueue = nil
+			c.pongRunning = false
+			c.pongMu.Unlock()
+			return
+		}
+	}
 }
 
 // MuxSubprotocol is the Sec-WebSocket-Protocol token that negotiates standards

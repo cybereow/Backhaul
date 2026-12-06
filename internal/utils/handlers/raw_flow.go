@@ -232,7 +232,7 @@ func (f *RawFlow) outPump() {
 	}
 	var seg int64 // bytes written on the current tunnel
 	for {
-		n, err := io.Copy(t.Conn, f.app)
+		n, err := spliceCopy(t.Conn, f.app)
 		seg += n
 		f.account(n)
 		switch {
@@ -277,7 +277,7 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 		t.Left = nil
 	}
 	for {
-		n, err := io.Copy(f.app, t.Conn)
+		n, err := spliceCopy(f.app, t.Conn)
 		seg += n
 		f.account(n)
 		switch {

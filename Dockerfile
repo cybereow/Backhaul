@@ -19,9 +19,9 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 # The commit the image is built from, shown in the first line of its log.
-ARG COMMIT=unknown
+ARG COMMIT=
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -ldflags="-s -w -X github.com/musix/backhaul/cmd.BuildCommit=${COMMIT}" -o /out/backhaul ./main.go
+    go build -ldflags="-s -w -X github.com/musix/backhaul/cmd.BuildCommit=${COMMIT}" -o /out/backhaul .
 
 # ---- runtime stage ----
 FROM alpine:3.20

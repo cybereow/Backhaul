@@ -149,6 +149,10 @@ func Run(configPath string, ctx context.Context) {
 	limits := proclimits.Read()
 	autoLimit := cfg.Server.AutoLimit || cfg.Client.AutoLimit || os.Getenv("BACKHAUL_AUTO_LIMIT") == "1"
 	if autoLimit || limits.CPUs > 0 || limits.Memory > 0 {
+		if autoLimit || limits.Memory > 0 {
+			cfg.Server.AutoLimit = true
+			cfg.Client.AutoLimit = true
+		}
 		procs, heap := proclimits.Apply(limits)
 		if limits.CPUs > 0 || limits.Memory > 0 {
 			logger.Infof("container limits: %.2f CPU core(s), %d MB memory (0 = none); the machine has %d core(s)", limits.CPUs, limits.Memory>>20, runtime.NumCPU())
@@ -195,6 +199,14 @@ func Run(configPath string, ctx context.Context) {
 	}
 	if configType == "client" && cfg.Client.Token == "" {
 		logger.Fatalf("client 'token' is required: set it in the [client] config (it must match the server's token)")
+	}
+
+	if configType == "server" {
+		switch cfg.Server.RawReplay {
+		case "", "auto", "always", "off":
+		default:
+			logger.Fatalf("invalid server raw_replay %q: must be one of auto, always, off", cfg.Server.RawReplay)
+		}
 	}
 
 	// mux_stripe and mux_stripe_parity share one set of bounds for both roles

@@ -141,9 +141,14 @@ func ReadUsage() (u Usage) {
 		}
 	}
 	u.Memory = MemoryUsage()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	u.Heap = int64(ms.HeapInuse)
+	memSamples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+	}
+	metrics.Read(memSamples)
+	if memSamples[0].Value.Kind() == metrics.KindUint64 && memSamples[1].Value.Kind() == metrics.KindUint64 {
+		u.Heap = int64(memSamples[0].Value.Uint64() + memSamples[1].Value.Uint64())
+	}
 	u.Goroutines = runtime.NumGoroutine()
 	u.Procs = runtime.GOMAXPROCS(0)
 	return u

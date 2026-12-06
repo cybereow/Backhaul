@@ -70,7 +70,13 @@ func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecu
 		rawConn.Close()
 		return nil, fmt.Errorf("utls preset application failed: %w", err)
 	}
-	if err := uConn.HandshakeContext(ctx); err != nil {
+	hctx := ctx
+	var hcancel context.CancelFunc
+	if timeout > 0 {
+		hctx, hcancel = context.WithTimeout(ctx, timeout)
+		defer hcancel()
+	}
+	if err := uConn.HandshakeContext(hctx); err != nil {
 		rawConn.Close()
 		return nil, fmt.Errorf("utls handshake failed: %w", err)
 	}

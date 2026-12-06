@@ -239,6 +239,7 @@ func (s *Session) grantLoop() {
 
 			active := int32(0)
 			idle := streams[:0:0]
+			reclaim := true
 			for _, st := range streams {
 				st.bufferLock.Lock()
 				buffered := len(st.buffers) > 0
@@ -248,7 +249,9 @@ func (s *Session) grantLoop() {
 					active++
 					continue
 				}
-				st.reclaimWindow()
+				if reclaim && !st.reclaimWindow() {
+					reclaim = false
+				}
 				idle = append(idle, st)
 			}
 			s.activeStreams.Store(active)
@@ -266,7 +269,7 @@ func (s *Session) grantLoop() {
 // reclaimWindow puts an idle stream back on the initial window and tells the
 // peer. Nothing is buffered and nothing has arrived for idleReclaim, so nothing
 // is taken to be on its way: the stream's grant is the new window alone.
-func (s *Stream) reclaimWindow() {
+func (s *Stream) reclaimWindow() bool {
 	s.updLock.Lock()
 	defer s.updLock.Unlock()
 
@@ -274,7 +277,7 @@ func (s *Stream) reclaimWindow() {
 	sess.grantMu.Lock()
 	if s.grant <= initialPeerWindow {
 		sess.grantMu.Unlock()
-		return
+		return true
 	}
 	s.bufferLock.Lock()
 	consumed := s.numRead
@@ -295,7 +298,8 @@ func (s *Stream) reclaimWindow() {
 	frame.data = hdr[:]
 	deadline := time.NewTimer(grantTick)
 	defer deadline.Stop()
-	_, _ = sess.writeFrameInternal(frame, deadline.C, CLSCTRL)
+	_, err := sess.writeFrameInternal(frame, deadline.C, CLSCTRL)
+	return err == nil
 }
 
 // updateQuantum is how many consumed bytes pass between two window updates: a

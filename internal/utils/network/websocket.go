@@ -108,9 +108,7 @@ func NewWebSocketConn(conn net.Conn, state ws.State, br *bufio.Reader) *WebSocke
 			return err
 		}
 		if hdr.OpCode == ws.OpPing {
-			wsConn.writeMu.Lock()
-			defer wsConn.writeMu.Unlock()
-			return wsutil.WriteMessage(wrap, state, ws.OpPong, payload)
+			return wsConn.sendPongBestEffort(payload)
 		}
 		return nil
 	}
@@ -155,10 +153,7 @@ func (c *WebSocketConn) NextReader() (int, io.Reader, error) {
 			if err != nil {
 				return 0, nil, err
 			}
-			c.writeMu.Lock()
-			err = wsutil.WriteMessage(c.Conn, c.state, ws.OpPong, payload)
-			c.writeMu.Unlock()
-			if err != nil {
+			if err := c.sendPongBestEffort(payload); err != nil {
 				return 0, nil, err
 			}
 			continue
@@ -207,7 +202,20 @@ func (c *WebSocketConn) Detach() ([]byte, net.Conn) {
 		}
 		conn = u.UnderlyingConn()
 	}
+	c.writer = nil
+	c.reader = nil
 	return left, conn
+}
+
+func (c *WebSocketConn) sendPongBestEffort(payload []byte) error {
+	if !c.writeMu.TryLock() {
+		return nil
+	}
+	defer c.writeMu.Unlock()
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(streamCloseTimeout))
+	err := wsutil.WriteMessage(c.Conn, c.state, ws.OpPong, payload)
+	_ = c.Conn.SetWriteDeadline(time.Time{})
+	return err
 }
 
 // MuxSubprotocol is the Sec-WebSocket-Protocol token that negotiates standards

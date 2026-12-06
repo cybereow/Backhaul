@@ -548,7 +548,7 @@ func (s *WsTransport) tunnelListener() {
 		// how long an unauthenticated client may take to send its request
 		// headers (auth runs only after they're read), so a slow-header client
 		// can't pin a goroutine and a completed TLS session indefinitely.
-		IdleTimeout:       -1,
+		IdleTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.logger.Tracef("received http request from %s", r.RemoteAddr)
@@ -569,6 +569,7 @@ func (s *WsTransport) tunnelListener() {
 					return
 				}
 				s.logger.Warnf("unauthorized request from %s, closing connection", r.RemoteAddr)
+				w.Header().Set("Connection", "close")
 				http.Error(w, "unauthorized", http.StatusUnauthorized) // Send 401 Unauthorized response
 				return
 			}
@@ -710,7 +711,9 @@ func (s *WsTransport) tunnelListener() {
 
 	// Gracefully shutdown the server
 	s.logger.Infof("shutting down the webSocket server on %s", addr)
-	if err := server.Shutdown(context.Background()); err != nil {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
 		s.logger.Errorf("Failed to gracefully shutdown the server: %v", err)
 	}
 
@@ -943,6 +946,7 @@ func (s *WsTransport) handleLoop() {
 						}
 						localConn.conn.Close()
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						return
 					}
 					select {
@@ -950,7 +954,7 @@ func (s *WsTransport) handleLoop() {
 						age := time.Duration(time.Now().UnixMilli()-localConn.timeCreated) * time.Millisecond
 						s.logger.Debugf("timeouted local connection: %d ms", age.Milliseconds())
 						localConn.conn.Close()
-						tunnelConnection.conn.Close()
+						s.requeueOrClose(g, tunnelConnection)
 						break loop
 					default:
 					}
@@ -994,6 +998,7 @@ func (s *WsTransport) handleLoop() {
 						}
 						tunnelConnection.conn.NetConn().SetDeadline(time.Time{}) //nolint:errcheck
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						localConn.conn.Close()
 						if !setupTimer.Stop() {
 							select {
@@ -1012,6 +1017,7 @@ func (s *WsTransport) handleLoop() {
 					if ctx.Err() != nil {
 						tunnelConnection.conn.NetConn().SetDeadline(time.Time{}) //nolint:errcheck
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						if !setupTimer.Stop() {
 							select {
 							case <-setupTimer.C:
@@ -1027,6 +1033,7 @@ func (s *WsTransport) handleLoop() {
 						s.logger.Debugf("timeouted local connection: %d ms", age.Milliseconds())
 						tunnelConnection.conn.NetConn().SetDeadline(time.Time{}) //nolint:errcheck
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						localConn.conn.Close()
 						break loop
 					default:
@@ -1042,7 +1049,7 @@ func (s *WsTransport) handleLoop() {
 					var raw3Grant *handlers.ReplayGrant
 					flowID := ""
 					useRaw3 := useRaw && wantResume && s.config.RawReplay != "off" && s.config.ResumeWindow >= 0 && caps&handlers.CapRawReplay != 0
-					allowOffload := useRaw3 && s.config.RawReplay != "always" && caps&handlers.CapRawSpliceOffload != 0
+					allowOffload := useRaw3 && s.config.Mode == config.WS && s.config.RawReplay != "always" && caps&handlers.CapRawSpliceOffload != 0
 					if useRaw3 {
 						raw3ID = newFlowID()
 						raw3Grant = handlers.DefaultReplayBudget.Open(false)
@@ -1153,7 +1160,7 @@ func (s *WsTransport) handleLoop() {
 // MaxConnAge and returning the youngest remaining candidate (preferring rawOK
 // when raw mode is active). Non-selected candidates are requeued.
 func (s *WsTransport) pickFreshestTunnel(g *wsGeneration, first TunnelChannel) (TunnelChannel, bool) {
-	retireCutoff := s.config.MaxConnAge * 4 / 5
+	retireCutoff := time.Duration(float64(s.config.MaxConnAge) * rotateFraction)
 	preferRaw := s.config.Raw
 
 	var best TunnelChannel

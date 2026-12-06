@@ -170,6 +170,9 @@ func (c *WsTransport) handleRawAttach(g *wsGeneration, tunnelConn *network.WebSo
 	case mode != utils.AttachDrained || flags != 0:
 		reject(utils.AttachRejectUnsupported, fmt.Sprintf("mode %d flags %d", mode, flags))
 		return
+	case pending:
+		reject(utils.AttachRejectBusy, "flow still being set up; try again")
+		return
 	case swapper == nil:
 		reject(utils.AttachRejectUnknownFlow, "unknown or finished flow")
 		return

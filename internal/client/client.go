@@ -178,6 +178,7 @@ func (c *Client) Start() {
 			RetryInterval:        time.Duration(c.config.RetryInterval) * time.Second,
 			DialTimeOut:          time.Duration(c.config.DialTimeout) * time.Second,
 			ConnPoolSize:         c.config.ConnectionPool,
+			MaxDialRate:          c.config.MaxDialRate,
 			Token:                c.config.Token,
 			MuxVersion:           c.config.MuxVersion,
 			MaxFrameSize:         c.config.MaxFrameSize,

@@ -2,6 +2,7 @@ name: Build
 
 on:
   push:
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -26,7 +27,7 @@ jobs:
           go-version-file: 'go.mod'
 
       - name: Build
-        run: go build -ldflags="-s -w" -o backhaul_linux_amd64 ./main.go
+        run: go build -ldflags="-s -w -X github.com/musix/backhaul/cmd.BuildCommit=${{ github.sha }}" -o backhaul_linux_amd64 .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -55,7 +56,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
 
       - name: Build
-        run: go build -ldflags="-s -w" -tags openssl -o backhaul_linux_amd64_openssl ./main.go
+        run: go build -ldflags="-s -w -X github.com/musix/backhaul/cmd.BuildCommit=${{ github.sha }}" -tags openssl -o backhaul_linux_amd64_openssl .
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -65,7 +66,6 @@ jobs:
 
   test-linux-amd64:
     name: Test (linux/amd64)
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     steps:

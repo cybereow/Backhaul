@@ -34,6 +34,7 @@ type rawResumableFlow struct {
 	id         uint64
 	sw         *handlers.PumpSwapper
 	g          *wsGeneration
+	userConn   net.Conn
 	remoteAddr string
 	replay     bool
 
@@ -114,6 +115,7 @@ func (s *WsTransport) runRawResumableFlow(
 		id:         flowID,
 		sw:         sw,
 		g:          g,
+		userConn:   userConn,
 		remoteAddr: remoteAddr,
 		replay:     grant != nil,
 		born:       bornAt,
@@ -234,6 +236,7 @@ func (s *WsTransport) migrateRawFlow(ctx context.Context, f *rawResumableFlow) e
 
 	return f.sw.Promote(ctx, []net.Conn{leg}, func() (net.Conn, error) {
 		f.setTunnel(tc.born, leg.DeadCh())
+		s.clampActiveFlowSockets(raw, f.userConn)
 		return handlers.NewHalfCloseConn(leg), nil
 	})
 }
@@ -336,6 +339,7 @@ func (s *WsTransport) resumeRawOnce(ctx context.Context, f *rawResumableFlow, re
 	defer cancel()
 	return f.sw.Resume(rctx, leg, func() (net.Conn, error) {
 		f.setTunnel(tc.born, leg.DeadCh())
+		s.clampActiveFlowSockets(raw, f.userConn)
 		return handlers.NewHalfCloseConn(leg), nil
 	})
 }
@@ -358,6 +362,7 @@ func (s *WsTransport) reopenRawFlow(ctx context.Context, f *rawResumableFlow) er
 	defer cancel()
 	err = f.sw.Reopen(rctx, func() (net.Conn, error) {
 		f.setTunnel(tc.born, leg.DeadCh())
+		s.clampActiveFlowSockets(raw, f.userConn)
 		return handlers.NewHalfCloseConn(leg), nil
 	})
 	if err != nil {

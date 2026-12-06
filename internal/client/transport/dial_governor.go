@@ -44,6 +44,7 @@ type dialGovernor struct {
 	initRate     float64
 	currentRate  float64
 	maxRate      float64
+	ceilRate     float64
 	srtt         time.Duration
 	minDialRTT   time.Duration
 	minRTTAt     time.Time
@@ -80,6 +81,7 @@ func newDialGovernor(enabled bool, poolSize, numEndpoints int, maxDialRate float
 		initRate:    initRate,
 		currentRate: initRate,
 		maxRate:     maxRate,
+		ceilRate:    maxRate,
 		wake:        make(chan struct{}),
 	}
 	g.enabled.Store(enabled)
@@ -115,6 +117,7 @@ func (g *dialGovernor) configure(enabled bool, poolSize, numEndpoints int, maxDi
 	g.initRate = initRate
 	g.currentRate = initRate
 	g.maxRate = maxRate
+	g.ceilRate = maxRate
 	g.srtt = 0
 	g.minDialRTT = 0
 	g.minRTTAt = time.Time{}
@@ -152,7 +155,8 @@ func (g *dialGovernor) reset() {
 	g.mu.Lock()
 	g.cwnd = g.initCwnd
 	g.ssthresh = 0
-	g.currentRate = min(g.maxRate, max(2.0, g.maxRate*0.5))
+	g.currentRate = min(g.ceilRate, max(2.0, g.ceilRate*0.5))
+	g.maxRate = g.ceilRate
 	g.srtt = 0
 	g.minDialRTT = 0
 	g.minRTTAt = time.Time{}
@@ -274,6 +278,9 @@ func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
 		g.cwnd = min(g.maxCwnd, g.cwnd+1.0/g.cwnd)
 	}
 	g.currentRate = min(g.maxRate, g.currentRate+0.25)
+	if g.failures == 0 && g.maxRate < g.ceilRate {
+		g.maxRate = min(g.ceilRate, g.maxRate+0.1)
+	}
 	g.notifyLocked()
 }
 
@@ -319,6 +326,9 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 		g.currentRate = max(0.5, g.currentRate*0.5)
 		g.maxRate = max(1.0, min(g.maxRate, g.currentRate*2.0))
 		g.failures++
+		if g.failures > 6 {
+			g.failures = 6
+		}
 		g.lastFailAt = now
 	}
 

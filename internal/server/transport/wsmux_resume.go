@@ -229,7 +229,7 @@ func (s *WsMuxTransport) dispatchResumable(g *wsGeneration, appConn net.Conn, st
 	defer s.unregisterFlow(flowID)
 	sw.Start()
 	if grant != nil {
-		go s.driveResume(g.ctx, f)
+		g.start(func() { s.driveResume(g.ctx, f) })
 	}
 	if promotable {
 		s.watchPromotion(g, flowID, sw, f)

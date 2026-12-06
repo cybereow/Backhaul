@@ -191,13 +191,18 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 		path = fmt.Sprintf("%s/%s", path, strconv.Itoa(int(randomUserID)))
 	}
 
+	upgradeTimeout := timeout
+	if upgradeTimeout <= 0 {
+		upgradeTimeout = 15 * time.Second
+	}
+
 	switch mode {
 	case config.WS, config.WSMUX:
 		wsURL = fmt.Sprintf("ws://%s%s", addr, path)
 
 		dialer = ws.Dialer{
 			Header:  ws.HandshakeHeaderHTTP(headers),
-			Timeout: 45 * time.Second,
+			Timeout: upgradeTimeout,
 			NetDial: func(ctx context.Context, _, addr string) (net.Conn, error) {
 				conn, err := TcpDialer(ctx, edgeIP, "", timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, mss)
 				if err != nil {
@@ -216,7 +221,7 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 
 		dialer = ws.Dialer{
 			Header:  ws.HandshakeHeaderHTTP(headers),
-			Timeout: 45 * time.Second,
+			Timeout: upgradeTimeout,
 			NetDial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				// insecureSkipVerify is the inverse of tls_verify. Verification
 				// is ON by default: the server must present a valid certificate

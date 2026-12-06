@@ -65,6 +65,7 @@ type WsTransport struct {
 	rawCaps           atomic.Uint32
 	// rawFlows / framedFlows count the flows started in each form.
 	rawFlows, framedFlows atomic.Int64
+	framedFallbackWarned  atomic.Bool
 	// flows holds the raw flows that can be moved, by id. moves counts completed
 	// moves, for diagnostics and tests.
 	flows      sync.Map
@@ -227,6 +228,7 @@ func (s *WsTransport) Restart() {
 	s.config.TunnelStatus = ""
 	atomic.StoreInt32(&s.activeFlows, 0)
 	s.bulkFlows.Store(0)
+	s.framedFallbackWarned.Store(false)
 
 	s.Start()
 }
@@ -1098,8 +1100,12 @@ func (s *WsTransport) handleLoop() {
 					s.logger.Tracef("flow to %s: raw=%t (path verified %t, connection can %t)", localConn.remoteAddr, useRaw, rawModeOn, tunnelConnection.rawOK)
 					if useRaw {
 						s.rawFlows.Add(1)
+						s.framedFallbackWarned.Store(false)
 					} else {
 						s.framedFlows.Add(1)
+						if s.config.Raw && s.rawOKAt.Load() > 0 && s.framedFallbackWarned.CompareAndSwap(false, true) {
+							s.logger.Warnf("raw flow fell back to framed websocket (path_verified=%t tunnel_raw=%t)", rawModeOn, tunnelConnection.rawOK)
+						}
 					}
 					// SUCCESS: clear the setup deadline before handing the
 					// tunnel connection to WSConnectionHandler so data-path

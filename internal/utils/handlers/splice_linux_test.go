@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -52,11 +53,64 @@ func TestSplicePipeSizeScalesWithKernel(t *testing.T) {
 		t.Fatalf("newSplicePipe: %v", err)
 	}
 	defer p.close()
-	if p.cap <= 0 {
-		t.Fatalf("pipe cap = %d, want > 0", p.cap)
+	if p.cap.Load() <= 0 || p.defCap <= 0 {
+		t.Fatalf("pipe cap = %d defCap = %d, want > 0", p.cap.Load(), p.defCap)
 	}
-	if maxSz := kernelPipeMaxSize(); maxSz > 0 && p.cap < maxSz {
-		t.Logf("pipe cap %d < kernelPipeMaxSize %d (unprivileged container cap)", p.cap, maxSz)
+	if int(p.cap.Load()) != p.defCap {
+		t.Fatalf("fresh pipe cap = %d, want kernel default %d (demand-grown, not eager max)", p.cap.Load(), p.defCap)
+	}
+}
+
+func TestSplicePipeDemandGrowthAndSoftLimitSafety(t *testing.T) {
+	base := splicePipeBytes.Load()
+	pageFloor := int64(os.Getpagesize() * 2)
+
+	// 100 concurrent pipes under an unprivileged UID must stay above the
+	// 1-2 page kernel soft-limit clamp and return splicePipeBytes to baseline.
+	pipes := make([]*splicePipe, 0, 100)
+	for i := 0; i < 100; i++ {
+		p, err := newSplicePipe()
+		if err != nil {
+			for _, op := range pipes {
+				op.close()
+			}
+			t.Fatalf("newSplicePipe #%d: %v", i, err)
+		}
+		if p.cap.Load() <= pageFloor {
+			capVal := p.cap.Load()
+			p.close()
+			for _, op := range pipes {
+				op.close()
+			}
+			t.Fatalf("pipe #%d clamped to %d <= %d bytes (pipe-user-pages-soft exhausted)", i, capVal, pageFloor)
+		}
+		pipes = append(pipes, p)
+	}
+	if got := splicePipeBytes.Load(); got <= base {
+		t.Fatalf("expected splicePipeBytes > %d while 100 pipes open, got %d", base, got)
+	}
+	for _, p := range pipes {
+		p.close()
+	}
+	if got := splicePipeBytes.Load(); got != base {
+		t.Fatalf("splicePipeBytes = %d after closing all pipes, want %d", got, base)
+	}
+
+	// Verify demand growth and shrink-on-release.
+	p, err := newSplicePipe()
+	if err != nil {
+		t.Fatalf("newSplicePipe: %v", err)
+	}
+	defer p.close()
+	if maxSz := kernelPipeMaxSize(); maxSz > p.defCap {
+		p.tryGrow(maxSz)
+		if int(p.cap.Load()) <= p.defCap {
+			t.Logf("tryGrow did not increase above defCap=%d (budget=%d, pipeMax=%d)", p.defCap, splicePipeBudgetBytes(), maxSz)
+		}
+		p.shrinkToDefault()
+		if int(p.cap.Load()) != p.defCap {
+			t.Fatalf("after shrinkToDefault cap = %d, want %d", p.cap.Load(), p.defCap)
+		}
 	}
 }
 

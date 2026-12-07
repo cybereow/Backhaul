@@ -34,6 +34,18 @@ func pooledCopy(dst, src net.Conn) (int64, error) {
 	return io.CopyBuffer(dst, src, *bufPtr)
 }
 
+// copyRaw transfers between two connections, using Go's stdlib io.Copy for
+// TCP-to-TCP pairs (which invokes internal/poll.Splice with native 1 MiB
+// pooled pipes on Linux) and a pooled 64 KiB buffer otherwise (e.g. TLS).
+func copyRaw(dst, src net.Conn) (int64, error) {
+	if _, dstTCP := dst.(*net.TCPConn); dstTCP {
+		if _, srcTCP := src.(*net.TCPConn); srcTCP {
+			return io.Copy(dst, src)
+		}
+	}
+	return pooledCopy(dst, src)
+}
+
 func TCPConnectionHandler(ctx context.Context, proxyProtocol bool, from net.Conn, to net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
 	// Write Proxy Protocol V2 Header
 	if proxyProtocol {

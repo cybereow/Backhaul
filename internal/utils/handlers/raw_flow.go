@@ -235,7 +235,7 @@ func (f *RawFlow) outPump(initSent int64) {
 		f.account(int64(len(f.toTun)))
 	}
 	for {
-		n, err := spliceCopy(t.Conn, f.app)
+		n, err := copyRaw(t.Conn, f.app)
 		seg += n
 		f.account(n)
 		switch {
@@ -280,7 +280,7 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 		t.Left = nil
 	}
 	for {
-		n, err := spliceCopy(f.app, t.Conn)
+		n, err := copyRaw(f.app, t.Conn)
 		seg += n
 		f.account(n)
 		switch {

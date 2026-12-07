@@ -531,3 +531,91 @@ func TestRawFlowMoveWithPrefixedConn(t *testing.T) {
 	p.pushAndCheck(42, 128<<10, 128<<10, false)
 	p.finished.Wait()
 }
+
+func TestCopyRawTCPAndPipe(t *testing.T) {
+	t.Run("tcp bulk transfer", func(t *testing.T) {
+		inSrv, inCli := tcpPair(t)
+		outSrv, outCli := tcpPair(t)
+
+		const total = 256 << 10
+		payload := make([]byte, total)
+		for i := range payload {
+			payload[i] = byte(i*31 + 7)
+		}
+
+		go func() {
+			_, _ = inSrv.Write(payload)
+			_ = inSrv.Close()
+		}()
+
+		got := make([]byte, total)
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(outSrv, got)
+			readDone <- err
+		}()
+
+		n, err := copyRaw(outCli, inCli)
+		require.NoError(t, err)
+		require.Equal(t, int64(total), n)
+		_ = outCli.Close()
+
+		require.NoError(t, <-readDone)
+		require.Equal(t, payload, got)
+	})
+
+	t.Run("tcp deadline preserves subsequent bytes", func(t *testing.T) {
+		inSrv, inCli := tcpPair(t)
+		outSrv, outCli := tcpPair(t)
+
+		part1 := []byte("hello-part1-")
+		part2 := []byte("world-part2")
+		_, err := inSrv.Write(part1)
+		require.NoError(t, err)
+
+		require.NoError(t, inCli.SetReadDeadline(time.Now().Add(40*time.Millisecond)))
+		n1, err := copyRaw(outCli, inCli)
+		require.Error(t, err)
+		var ne net.Error
+		require.ErrorAs(t, err, &ne)
+		require.True(t, ne.Timeout())
+		require.Equal(t, int64(len(part1)), n1)
+
+		require.NoError(t, inCli.SetReadDeadline(time.Time{}))
+		go func() {
+			_, _ = inSrv.Write(part2)
+			_ = inSrv.Close()
+		}()
+		n2, err := copyRaw(outCli, inCli)
+		require.NoError(t, err)
+		require.Equal(t, int64(len(part2)), n2)
+		_ = outCli.Close()
+
+		got, err := io.ReadAll(outSrv)
+		require.NoError(t, err)
+		require.Equal(t, append(part1, part2...), got)
+	})
+
+	t.Run("non-tcp pipe uses pooledCopy", func(t *testing.T) {
+		inSrv, inCli := net.Pipe()
+		outSrv, outCli := net.Pipe()
+
+		payload := []byte("non-tcp-pipe-payload")
+		go func() {
+			_, _ = inSrv.Write(payload)
+			_ = inSrv.Close()
+		}()
+
+		gotCh := make(chan []byte, 1)
+		go func() {
+			b, _ := io.ReadAll(outSrv)
+			gotCh <- b
+		}()
+
+		n, err := copyRaw(outCli, inCli)
+		require.NoError(t, err)
+		require.Equal(t, int64(len(payload)), n)
+		_ = outCli.Close()
+		require.Equal(t, payload, <-gotCh)
+	})
+}

@@ -449,7 +449,7 @@ func TestRawOffloadOnReplaySaturationRequiresPeerAck(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for replay ring saturation grow signal")
 		}
-		_ = b0.(ackConn).SendAck(300 << 10)
+		_ = b0.(ackConn).SendAck(pA.replay.ring.end())
 
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {

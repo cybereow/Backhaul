@@ -1316,6 +1316,50 @@ func (s *WsTransport) pruneRetiredTunnels(g *wsGeneration, tunnelCh chan TunnelC
 	return pruned
 }
 
+// evictNonRawIdleTunnels closes idle pre-probe connections (rawOK=false) queued
+// in tunnelChannel once raw flows are verified on the path and requests fresh
+// replacements so new flows do not start on framed WebSocket.
+func (s *WsTransport) evictNonRawIdleTunnels(g *wsGeneration) int {
+	tunnelCh, reqCh := s.tunnelChannel, s.reqNewConnChan
+	n := len(tunnelCh)
+	evicted := 0
+	for i := 0; i < n; i++ {
+		select {
+		case tc := <-tunnelCh:
+			if tc.isRetired() {
+				if g != nil {
+					g.release(tc.conn)
+				}
+				continue
+			}
+			if !tc.rawOK {
+				if s.closeIdleTunnel(&tc) {
+					if g != nil {
+						g.release(tc.conn)
+					}
+					evicted++
+					select {
+					case reqCh <- struct{}{}:
+					default:
+					}
+				}
+				continue
+			}
+			select {
+			case tunnelCh <- tc:
+			default:
+				tc.conn.Close()
+				if g != nil {
+					g.release(tc.conn)
+				}
+			}
+		default:
+			return evicted
+		}
+	}
+	return evicted
+}
+
 func (s *WsTransport) keepAlive(g *wsGeneration, conn *TunnelChannel) {
 	ctx, tunnelCh, reqCh := s.ctx, s.tunnelChannel, s.reqNewConnChan
 	// Jittered like the control channel heartbeat: a pool of idle connections

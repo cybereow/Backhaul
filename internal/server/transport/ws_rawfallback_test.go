@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -380,4 +382,35 @@ func TestRawFirstFlowsAreRawRightAfterStart(t *testing.T) {
 	require.Zero(t, echoFlows(addr, 12))
 	require.Zero(t, srv.framedFlows.Load(), "a flow right after start-up was framed")
 	require.GreaterOrEqual(t, srv.rawFlows.Load(), int64(12))
+}
+
+func TestEvictNonRawIdleTunnelsOnVerify(t *testing.T) {
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	g := newWsGeneration(t.Context())
+	s := &WsTransport{
+		logger:         logger,
+		tunnelChannel:  make(chan TunnelChannel, 8),
+		reqNewConnChan: make(chan struct{}, 8),
+	}
+
+	_, framed1 := makeWsConnPair(t)
+	_, framed2 := makeWsConnPair(t)
+	_, raw1 := makeWsConnPair(t)
+	for _, c := range []*network.WebSocketConn{framed1, framed2, raw1} {
+		require.True(t, g.own(c))
+	}
+
+	s.tunnelChannel <- TunnelChannel{conn: framed1, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}, rawOK: false}
+	s.tunnelChannel <- TunnelChannel{conn: raw1, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}, rawOK: true}
+	s.tunnelChannel <- TunnelChannel{conn: framed2, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}, rawOK: false}
+
+	evicted := s.evictNonRawIdleTunnels(g)
+	require.Equal(t, 2, evicted)
+	require.Equal(t, 1, len(s.tunnelChannel))
+	require.Equal(t, 2, len(s.reqNewConnChan))
+
+	kept := <-s.tunnelChannel
+	require.True(t, kept.rawOK)
+	require.Equal(t, raw1, kept.conn)
 }

@@ -139,9 +139,23 @@ func (g *dialGovernor) setControlDown(down bool) {
 	if g == nil {
 		return
 	}
-	g.controlDown.Store(down)
+	prev := g.controlDown.Swap(down)
 	if !down {
 		g.mu.Lock()
+		if prev {
+			// Control just recovered from an outage/pod-restart where /channel
+			// 502/503 retries may have driven cwnd=1 and maxRate=1/s. Clear that
+			// outage penalty so the pool refills normally instead of staying
+			// throttled for the next 50+ dials.
+			g.failures = 0
+			g.lastFailAt = time.Time{}
+			g.backoffUntil = time.Time{}
+			g.probing = false
+			g.cwnd = g.initCwnd
+			g.ssthresh = 0
+			g.currentRate = g.initRate
+			g.maxRate = g.ceilRate
+		}
 		g.notifyLocked()
 		g.mu.Unlock()
 	}

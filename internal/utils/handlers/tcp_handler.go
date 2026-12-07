@@ -28,6 +28,12 @@ var copyBufferPool = sync.Pool{
 	},
 }
 
+func pooledCopy(dst, src net.Conn) (int64, error) {
+	bufPtr := copyBufferPool.Get().(*[]byte)
+	defer copyBufferPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
 func TCPConnectionHandler(ctx context.Context, proxyProtocol bool, from net.Conn, to net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
 	// Write Proxy Protocol V2 Header
 	if proxyProtocol {

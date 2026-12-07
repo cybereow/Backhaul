@@ -92,15 +92,15 @@ func spliceCopy(dst, src net.Conn) (int64, error) {
 	dstTCP, dstOK := dst.(*net.TCPConn)
 	srcTCP, srcOK := src.(*net.TCPConn)
 	if !dstOK || !srcOK {
-		return io.Copy(dst, src)
+		return pooledCopy(dst, src)
 	}
 	srcRaw, err := srcTCP.SyscallConn()
 	if err != nil {
-		return io.Copy(dst, src)
+		return pooledCopy(dst, src)
 	}
 	dstRaw, err := dstTCP.SyscallConn()
 	if err != nil {
-		return io.Copy(dst, src)
+		return pooledCopy(dst, src)
 	}
 
 	p, _ := splicePipePool.Get().(*splicePipe)
@@ -108,7 +108,7 @@ func spliceCopy(dst, src net.Conn) (int64, error) {
 		var perr error
 		p, perr = newSplicePipe()
 		if perr != nil {
-			return io.Copy(dst, src)
+			return pooledCopy(dst, src)
 		}
 	}
 
@@ -199,7 +199,7 @@ func spliceCopy(dst, src net.Conn) (int64, error) {
 	}
 
 	if fallback {
-		return io.Copy(dst, src)
+		return pooledCopy(dst, src)
 	}
 	return written, copyErr
 }

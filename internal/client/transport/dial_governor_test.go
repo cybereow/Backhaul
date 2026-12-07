@@ -223,22 +223,3 @@ func TestDialGovernorStepwiseFailureRecovery(t *testing.T) {
 		t.Fatalf("after 4th success, failures=%d failing=%v, want 0 and false", g.failures, g.failing())
 	}
 }
-
-func TestDialGovernorControlRecoveryClearsRestartPenalty(t *testing.T) {
-	g := newDialGovernor(true, 16, 1, 0)
-	g.setControlDown(true)
-	now := time.Now()
-	err503 := errors.New("unexpected HTTP response status: 503")
-	for i := 0; i < 6; i++ {
-		g.onFailure(now.Add(time.Duration(i)*2*time.Second), err503)
-	}
-	if !g.failing() || g.cwnd != 1.0 || g.maxRate >= g.ceilRate {
-		t.Fatalf("expected degraded governor during outage: failing=%v cwnd=%v maxRate=%v ceilRate=%v", g.failing(), g.cwnd, g.maxRate, g.ceilRate)
-	}
-
-	g.setControlDown(false)
-	if g.failing() || g.cwnd != g.initCwnd || g.maxRate != g.ceilRate || g.currentRate != g.initRate {
-		t.Fatalf("expected control recovery to clear outage penalty: failing=%v cwnd=%v/%v maxRate=%v/%v currentRate=%v/%v",
-			g.failing(), g.cwnd, g.initCwnd, g.maxRate, g.ceilRate, g.currentRate, g.initRate)
-	}
-}

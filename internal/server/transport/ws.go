@@ -1317,10 +1317,11 @@ func (s *WsTransport) pruneRetiredTunnels(g *wsGeneration, tunnelCh chan TunnelC
 }
 
 // evictNonRawIdleTunnels closes idle pre-probe connections (rawOK=false) queued
-// in tunnelChannel once raw flows are verified on the path and requests fresh
-// replacements so new flows do not start on framed WebSocket.
+// in tunnelChannel once raw flows are verified on the path. Closing each idle
+// socket triggers EOF on the client's tunnelDialer, waking its pool maintainer
+// (c.owe) to dial a fresh replacement without over-requesting via reqNewConnChan.
 func (s *WsTransport) evictNonRawIdleTunnels(g *wsGeneration) int {
-	tunnelCh, reqCh := s.tunnelChannel, s.reqNewConnChan
+	tunnelCh := s.tunnelChannel
 	n := len(tunnelCh)
 	evicted := 0
 	for i := 0; i < n; i++ {
@@ -1338,10 +1339,6 @@ func (s *WsTransport) evictNonRawIdleTunnels(g *wsGeneration) int {
 						g.release(tc.conn)
 					}
 					evicted++
-					select {
-					case reqCh <- struct{}{}:
-					default:
-					}
 				}
 				continue
 			}

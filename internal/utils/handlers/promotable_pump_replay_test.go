@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -405,7 +406,12 @@ func TestRawOffloadOnReplaySaturationRequiresPeerAck(t *testing.T) {
 		if err := pA.EnableReplay(limit); err != nil {
 			t.Fatal(err)
 		}
-		pA.SetReplayGrower(func(cur int) int { return cur })
+		growFired := make(chan struct{})
+		var growOnce sync.Once
+		pA.SetReplayGrower(func(cur int) int {
+			growOnce.Do(func() { close(growFired) })
+			return cur
+		})
 		pA.EnableRawSpliceOffload()
 		pA.Start()
 
@@ -420,13 +426,29 @@ func TestRawOffloadOnReplaySaturationRequiresPeerAck(t *testing.T) {
 
 		// Send initial 64 KiB and ACK it so firstOffset > 0.
 		go ua.Write(genPayload(64 << 10))
-		time.Sleep(20 * time.Millisecond)
+		sendDeadline := time.Now().Add(2 * time.Second)
+		for pA.replay.ring.end() < 64<<10 {
+			if time.Now().After(sendDeadline) {
+				t.Fatal("timed out waiting for initial 64 KiB to enter replay ring")
+			}
+			time.Sleep(time.Millisecond)
+		}
 		_ = b0.(ackConn).SendAck(64 << 10)
-		time.Sleep(20 * time.Millisecond)
+		ackDeadline := time.Now().Add(2 * time.Second)
+		for pA.replay.ring.firstOffset() < 64<<10 {
+			if time.Now().After(ackDeadline) {
+				t.Fatal("timed out waiting for initial 64 KiB ACK to be processed")
+			}
+			time.Sleep(time.Millisecond)
+		}
 
-		// Now saturate the 256 KiB ring (< 1 MiB total), wait past replayGrowAfter (3ms), then ACK.
+		// Now saturate the 256 KiB ring (< 1 MiB total), wait until replayGrowAfter fires, then ACK.
 		go ua.Write(genPayload(350 << 10))
-		time.Sleep(30 * time.Millisecond)
+		select {
+		case <-growFired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for replay ring saturation grow signal")
+		}
 		_ = b0.(ackConn).SendAck(300 << 10)
 
 		deadline := time.Now().Add(2 * time.Second)

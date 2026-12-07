@@ -408,7 +408,7 @@ func TestEvictNonRawIdleTunnelsOnVerify(t *testing.T) {
 	evicted := s.evictNonRawIdleTunnels(g)
 	require.Equal(t, 2, evicted)
 	require.Equal(t, 1, len(s.tunnelChannel))
-	require.Equal(t, 2, len(s.reqNewConnChan))
+	require.Zero(t, len(s.reqNewConnChan))
 
 	kept := <-s.tunnelChannel
 	require.True(t, kept.rawOK)

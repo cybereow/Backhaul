@@ -106,6 +106,7 @@ type WsConfig struct {
 	Raw           bool          // use raw flows (see handlers.RawFlowPrefix) while the path is verified to carry them; framed otherwise
 	RawReplay     string        // "auto" (default), "always", or "off"
 	RawProbeTTL   time.Duration // how long a successful probe is trusted (0 = default)
+	Speedtest     bool          // expose token-gated <path>/speedtest endpoint for raw ws/wss
 	SO_RCVBUF     int
 	SO_SNDBUF     int
 }
@@ -561,10 +562,17 @@ func (s *WsTransport) tunnelListener() {
 			// if a decoy fallback is configured it is reverse-proxied there so
 			// the origin looks like an ordinary website, otherwise it is
 			// rejected as before.
+			basePath := network.NormalizeBasePath(s.config.Path)
+			speedtestPath := basePath + "/speedtest"
 			probePrefix := rawProbePath(basePath)
 			isProbePath := s.config.Raw && strings.HasPrefix(r.URL.Path, probePrefix)
+			isAuthed := authorizedToken(r.Header.Get("Authorization"), expectedAuth)
+			if isAuthed && s.config.Speedtest && r.URL.Path == speedtestPath {
+				s.handleSpeedtestRequest(w, r)
+				return
+			}
 			isTunnelPath := r.URL.Path == channelPath || strings.HasPrefix(r.URL.Path, tunnelPathPrefix) || isProbePath
-			if !authorizedToken(r.Header.Get("Authorization"), expectedAuth) || !isTunnelPath {
+			if !isAuthed || !isTunnelPath {
 				if fallback != nil {
 					s.logger.Debugf("serving fallback for %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
 					fallback.ServeHTTP(w, r)

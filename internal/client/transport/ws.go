@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -857,6 +858,9 @@ func (c *WsTransport) tunnelDialer() {
 			raw := false
 			flowID := ""
 			switch {
+			case strings.HasPrefix(remoteAddr, handlers.RawSpeedtestPrefix):
+				c.handleRawSpeedtest(tunnelConn, strings.TrimPrefix(remoteAddr, handlers.RawSpeedtestPrefix))
+				return
 			case strings.HasPrefix(remoteAddr, handlers.RawFlowReplayAttachPrefix):
 				id, mode, flags, ok := parseRawAttach(strings.TrimPrefix(remoteAddr, handlers.RawFlowReplayAttachPrefix))
 				if !ok {
@@ -975,4 +979,31 @@ func (c *WsTransport) localDialer(tunnelCon *network.WebSocketConn, remoteAddr s
 		return
 	}
 	handlers.WSConnectionHandler(ctx, false, tunnelCon, localConnection, c.logger, c.usageMonitor, int(port), c.config.Sniffer)
+}
+
+func (c *WsTransport) handleRawSpeedtest(tunnelConn *network.WebSocketConn, spec string) {
+	dirStr, secStr, ok := strings.Cut(spec, "|")
+	sec, err := strconv.Atoi(secStr)
+	if !ok || err != nil || sec < 1 || sec > 30 || (dirStr != "down" && dirStr != "up") {
+		c.logger.Infof("malformed raw speedtest spec %q", spec)
+		tunnelConn.Close()
+		return
+	}
+	left, raw := tunnelConn.Detach()
+	rc := handlers.NewDetachedRawConn(raw, left, nil)
+	defer rc.Close()
+
+	dur := time.Duration(sec) * time.Second
+	_ = rc.SetDeadline(time.Now().Add(dur + 15*time.Second))
+	switch dirStr {
+	case "down":
+		bytes, el, err := utils.SpeedtestSink(rc)
+		if err == nil {
+			_ = utils.WriteSpeedtestReport(rc, bytes, el)
+		}
+	case "up":
+		if err := utils.SpeedtestSource(rc, dur); err == nil {
+			_, _, _ = utils.ReadSpeedtestReport(rc)
+		}
+	}
 }

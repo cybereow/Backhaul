@@ -755,18 +755,20 @@ func (c *WsTransport) awaitDialSlot(ctx context.Context, wait time.Duration) boo
 func (c *WsTransport) tunnelDialer() {
 	g, ctx := c.gen, c.ctx
 
-	// In flight only while dialing; handed to poolConnections once established.
-	if !c.awaitDialSlot(ctx, dialSlotWait) {
-		c.logger.Debug("idle connection ceiling reached, not dialling another tunnel connection")
-		return
-	}
-
 	releaseGov, isProbe, ok := c.gov.acquire(ctx, dialKindTunnel, dialSlotWait)
 	if !ok {
-		atomic.AddInt32(&c.pendingDials, -1)
 		if ctx.Err() == nil {
 			c.owe()
 		}
+		return
+	}
+
+	// Reserve pendingDials only after dialGovernor grants a slot so goroutines
+	// queued behind rate/concurrency limits do not falsely saturate idleCeiling.
+	if !c.awaitDialSlot(ctx, dialSlotWait) {
+		c.gov.cancelProbe(isProbe)
+		releaseGov()
+		c.logger.Debug("idle connection ceiling reached, not dialling another tunnel connection")
 		return
 	}
 

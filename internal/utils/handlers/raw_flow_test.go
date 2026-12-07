@@ -477,3 +477,57 @@ func TestRawFlowSwapDrainTimeoutDoesNotHang(t *testing.T) {
 		t.Fatal("RawFlow.Run did not exit after swap drain timeout")
 	}
 }
+
+type testPrefixedConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *testPrefixedConn) TakePrefix() ([]byte, net.Conn) {
+	p := c.prefix
+	c.prefix = nil
+	return p, c.Conn
+}
+
+// Regression: bindforward replays the initial HTTP request via PrefixedConn into
+// f.toTun. Moving the flow afterwards must include len(f.toTun) in outPump's
+// segment count so the peer's inPump drain count matches.
+func TestRawFlowMoveWithPrefixedConn(t *testing.T) {
+	user, srvApp := tcpPair(t)
+	svc, cliApp := tcpPair(t)
+	tunC, tunS := tcpPair(t)
+
+	prefix := []byte("GET / HTTP/1.1\r\nHost: example\r\n\r\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := &flowPair{t: t, user: user, service: svc}
+	p.srv = NewRawFlow(ctx, RawFlowConfig{
+		ID:     "f-prefix",
+		Tunnel: &RawTunnel{Conn: tunS, Born: time.Now()},
+		App:    &testPrefixedConn{Conn: srvApp, prefix: prefix},
+		Logger: quietLogger(),
+	})
+	p.cli = NewRawFlow(ctx, RawFlowConfig{
+		ID:     "f-prefix",
+		Tunnel: &RawTunnel{Conn: tunC, Born: time.Now()},
+		App:    cliApp,
+		Logger: quietLogger(),
+	})
+	p.finished.Add(2)
+	go func() { defer p.finished.Done(); p.srv.Run() }()
+	go func() { defer p.finished.Done(); p.cli.Run() }()
+
+	// Read the replayed prefix on svc, then move the tunnel connection before pushing body bytes.
+	gotPre := make([]byte, len(prefix))
+	_, err := io.ReadFull(svc, gotPre)
+	require.NoError(t, err)
+	require.Equal(t, prefix, gotPre)
+
+	srvErr, cliErr := p.move()
+	require.NoError(t, srvErr)
+	require.NoError(t, cliErr)
+
+	p.pushAndCheck(42, 128<<10, 128<<10, false)
+	p.finished.Wait()
+}

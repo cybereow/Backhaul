@@ -68,3 +68,11 @@ func setWindowClamp(fd int, size int) error {
 func setNotSentLowat(fd int, size int) error {
 	return unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, size)
 }
+
+func setRecvBufPlain(fd int, size int) error {
+	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, size)
+}
+
+func setSendBufPlain(fd int, size int) error {
+	return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, size)
+}

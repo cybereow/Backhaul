@@ -36,3 +36,11 @@ func setWindowClamp(fd int, size int) error {
 func setNotSentLowat(fd int, size int) error {
 	return nil
 }
+
+func setRecvBufPlain(fd int, size int) error {
+	return nil
+}
+
+func setSendBufPlain(fd int, size int) error {
+	return nil
+}

@@ -1187,6 +1187,10 @@ func (s *WsTransport) pickFreshestTunnel(g *wsGeneration, first TunnelChannel) (
 		if time.Since(tc.born) >= retireCutoff {
 			if s.closeIdleTunnel(&tc) {
 				g.release(tc.conn)
+				select {
+				case s.reqNewConnChan <- struct{}{}:
+				default:
+				}
 			}
 			return
 		}
@@ -1381,9 +1385,10 @@ func (s *WsTransport) keepAlive(g *wsGeneration, conn *TunnelChannel) {
 	// times out. A nil channel (rotation disabled) blocks forever in the select.
 	var rotate <-chan time.Time
 	if s.config.MaxConnAge > 0 {
-		// Spread idle retirement uniformly across [0.55, 0.90] * MaxConnAge so
-		// connections opened together do not all retire in lockstep.
-		frac := 0.55 + rand.Float64()*0.35
+		// Spread idle retirement uniformly before pickFreshestTunnel's
+		// rotateFraction cutoff so keepAlive replaces aging connections
+		// make-before-break instead of letting bursts discard them.
+		frac := rotateFraction*0.75 + rand.Float64()*(rotateFraction*0.25)
 		rotateTimer := time.NewTimer(time.Duration(float64(s.config.MaxConnAge) * frac))
 		defer rotateTimer.Stop()
 		rotate = rotateTimer.C

@@ -34,16 +34,47 @@ func pooledCopy(dst, src net.Conn) (int64, error) {
 	return io.CopyBuffer(dst, src, *bufPtr)
 }
 
-// copyRaw transfers between two connections, using Go's stdlib io.Copy for
-// TCP-to-TCP pairs (which invokes internal/poll.Splice with native 1 MiB
-// pooled pipes on Linux) and a pooled 64 KiB buffer otherwise (e.g. TLS).
+func pooledCopyN(dst, src net.Conn, n int64) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+	bufPtr := copyBufferPool.Get().(*[]byte)
+	defer copyBufferPool.Put(bufPtr)
+	written, err := io.CopyBuffer(dst, io.LimitReader(src, n), *bufPtr)
+	if written < n && err == nil {
+		err = io.EOF
+	}
+	return written, err
+}
+
+// copyRaw transfers between two connections, using kernel-budgeted splice(2)
+// with release-on-idle 1 MiB pipes for TCP-to-TCP pairs on Linux and a pooled
+// 64 KiB buffer otherwise (e.g. TLS).
 func copyRaw(dst, src net.Conn) (int64, error) {
 	if _, dstTCP := dst.(*net.TCPConn); dstTCP {
 		if _, srcTCP := src.(*net.TCPConn); srcTCP {
-			return io.Copy(dst, src)
+			return spliceCopy(dst, src, -1)
 		}
 	}
 	return pooledCopy(dst, src)
+}
+
+// copyRawN transfers n bytes between two connections, using kernel-budgeted
+// splice(2) for TCP-to-TCP pairs on Linux and a pooled 64 KiB buffer otherwise.
+func copyRawN(dst, src net.Conn, n int64) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+	if _, dstTCP := dst.(*net.TCPConn); dstTCP {
+		if _, srcTCP := src.(*net.TCPConn); srcTCP {
+			written, err := spliceCopy(dst, src, n)
+			if written < n && err == nil {
+				err = io.EOF
+			}
+			return written, err
+		}
+	}
+	return pooledCopyN(dst, src, n)
 }
 
 func TCPConnectionHandler(ctx context.Context, proxyProtocol bool, from net.Conn, to net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
@@ -187,6 +218,11 @@ func pickCopyMode(from net.Conn, to net.Conn) copyMode {
 func copyStream(to net.Conn, from net.Conn) (int64, error) {
 	switch pickCopyMode(from, to) {
 	case copySplice:
+		if _, toTCP := to.(*net.TCPConn); toTCP {
+			if _, fromTCP := from.(*net.TCPConn); fromTCP {
+				return copyRaw(to, from)
+			}
+		}
 		return io.Copy(to, from)
 	case copyWriteTo:
 		return from.(io.WriterTo).WriteTo(to)

@@ -301,7 +301,7 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 			}
 			for {
 				if cmd.drain > 0 { // what the peer sent on this tunnel that has not arrived yet
-					m, err := io.CopyN(f.app, t.Conn, cmd.drain)
+					m, err := copyRawN(f.app, t.Conn, cmd.drain)
 					seg += m
 					f.account(m)
 					if err != nil {

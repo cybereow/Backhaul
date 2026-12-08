@@ -104,11 +104,12 @@ func TestSpliceIdleConnectionsHoldZeroPipes(t *testing.T) {
 		t.Fatalf("splicePipeBytes=%d exceeded budget=%d", splicePipeBytes.Load(), budget)
 	}
 
-	// Trigger GC to drop idle sync.Pool entries: if any idle goroutine held a
-	// pipe, GC could not collect it.
+	// Trigger two GC cycles to flush sync.Pool's victim cache, then yield briefly
+	// so runtime.AddCleanup goroutines finish closing any collected pool pipes.
 	runtime.GC()
-	time.Sleep(50 * time.Millisecond)
 	runtime.GC()
+	runtime.Gosched()
+	time.Sleep(100 * time.Millisecond)
 	afterGCPipes := countSelfPipeFDs(t)
 	if delta := afterGCPipes - basePipes; delta > 4 {
 		t.Fatalf("idle goroutines retained pipes across GC: base=%d afterGC=%d delta=%d (want <= 4)", basePipes, afterGCPipes, delta)

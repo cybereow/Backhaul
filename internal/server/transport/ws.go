@@ -1187,10 +1187,6 @@ func (s *WsTransport) pickFreshestTunnel(g *wsGeneration, first TunnelChannel) (
 		if time.Since(tc.born) >= retireCutoff {
 			if s.closeIdleTunnel(&tc) {
 				g.release(tc.conn)
-				select {
-				case s.reqNewConnChan <- struct{}{}:
-				default:
-				}
 			}
 			return
 		}

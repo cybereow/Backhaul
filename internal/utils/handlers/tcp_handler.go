@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/musix/backhaul/internal/web"
 	"github.com/sirupsen/logrus"
@@ -47,27 +48,34 @@ func pooledCopyN(dst, src net.Conn, n int64) (int64, error) {
 	return written, err
 }
 
-// copyRaw transfers between two connections, using kernel-budgeted splice(2)
-// with release-on-idle 1 MiB pipes for TCP-to-TCP pairs on Linux and a pooled
-// 64 KiB buffer otherwise (e.g. TLS).
+// copyRaw transfers between two connections, using the native Go stdlib
+// io.CopyN splice gate for TCP-to-TCP pairs on Linux and a pooled 64 KiB
+// buffer otherwise (e.g. TLS).
 func copyRaw(dst, src net.Conn) (int64, error) {
-	if _, dstTCP := dst.(*net.TCPConn); dstTCP {
-		if _, srcTCP := src.(*net.TCPConn); srcTCP {
-			return spliceCopy(dst, src, -1)
+	return copyRawPausable(dst, src, nil)
+}
+
+// copyRawPausable is like copyRaw, but coordinates idle deadline clearing with
+// pauseReq so RawFlow.Swap read deadlines are never swallowed.
+func copyRawPausable(dst, src net.Conn, pauseReq *atomic.Bool) (int64, error) {
+	if dstTCP, ok := dst.(*net.TCPConn); ok {
+		if srcTCP, ok := src.(*net.TCPConn); ok {
+			return copyTCPNativeSplice(dstTCP, srcTCP, -1, pauseReq)
 		}
 	}
 	return pooledCopy(dst, src)
 }
 
-// copyRawN transfers n bytes between two connections, using kernel-budgeted
-// splice(2) for TCP-to-TCP pairs on Linux and a pooled 64 KiB buffer otherwise.
+// copyRawN transfers n bytes between two connections, using the native Go stdlib
+// io.CopyN splice gate for TCP-to-TCP pairs on Linux and a pooled 64 KiB
+// buffer otherwise.
 func copyRawN(dst, src net.Conn, n int64) (int64, error) {
 	if n <= 0 {
 		return 0, nil
 	}
-	if _, dstTCP := dst.(*net.TCPConn); dstTCP {
-		if _, srcTCP := src.(*net.TCPConn); srcTCP {
-			written, err := spliceCopy(dst, src, n)
+	if dstTCP, ok := dst.(*net.TCPConn); ok {
+		if srcTCP, ok := src.(*net.TCPConn); ok {
+			written, err := copyTCPNativeSplice(dstTCP, srcTCP, n, nil)
 			if written < n && err == nil {
 				err = io.EOF
 			}

@@ -235,7 +235,7 @@ func (f *RawFlow) outPump(initSent int64) {
 		f.account(int64(len(f.toTun)))
 	}
 	for {
-		n, err := copyRaw(t.Conn, f.app)
+		n, err := copyRawPausable(t.Conn, f.app, &f.out.pauseReq)
 		seg += n
 		f.account(n)
 		switch {
@@ -280,7 +280,7 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 		t.Left = nil
 	}
 	for {
-		n, err := copyRaw(f.app, t.Conn)
+		n, err := copyRawPausable(f.app, t.Conn, &f.in.pauseReq)
 		seg += n
 		f.account(n)
 		switch {

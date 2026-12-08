@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,7 +70,8 @@ func tcpLoopbackPair(tb testing.TB) (net.Conn, net.Conn) {
 	return cli, srvRes.c
 }
 
-func TestSpliceIdleConnectionsHoldZeroPipes(t *testing.T) {
+func TestNativeSpliceGateIdleConnectionsHoldZeroPipes(t *testing.T) {
+	runtime.GC()
 	runtime.GC()
 	basePipes := countSelfPipeFDs(t)
 
@@ -93,29 +95,14 @@ func TestSpliceIdleConnectionsHoldZeroPipes(t *testing.T) {
 		}(inPeer, outPeer)
 	}
 
-	// Let all 240 copyRaw goroutines enter SyscallConn.Read and park on EAGAIN.
-	time.Sleep(150 * time.Millisecond)
-
-	idlePipes := countSelfPipeFDs(t)
-	if delta := idlePipes - basePipes; delta > 64 {
-		t.Fatalf("idle connections created too many pooled pipes: base=%d idle=%d delta=%d (want <= 64)", basePipes, idlePipes, delta)
-	}
-	if budget := splicePipeBudgetBytes(); budget > 0 && splicePipeBytes.Load() > budget {
-		t.Fatalf("splicePipeBytes=%d exceeded budget=%d", splicePipeBytes.Load(), budget)
-	}
-
-	// Trigger two GC cycles to flush sync.Pool's victim cache, then yield briefly
-	// so runtime.AddCleanup goroutines finish closing any collected pool pipes.
-	runtime.GC()
-	runtime.GC()
-	runtime.Gosched()
 	time.Sleep(100 * time.Millisecond)
-	afterGCPipes := countSelfPipeFDs(t)
-	if delta := afterGCPipes - basePipes; delta > 4 {
-		t.Fatalf("idle goroutines retained pipes across GC: base=%d afterGC=%d delta=%d (want <= 4)", basePipes, afterGCPipes, delta)
+
+	// Zero pipes should be created for idle flows even without GC.
+	if delta := countSelfPipeFDs(t) - basePipes; delta != 0 {
+		t.Fatalf("idle connections created pipes: base=%d now=%d delta=%d (want 0)", basePipes, countSelfPipeFDs(t), delta)
 	}
 
-	// Verify an active 4 MiB transfer still works at full pipe size while 240 idle pumps are parked.
+	// Active 4 MiB bulk flow alongside the 240 idle goroutines must transfer byte-exact.
 	const payloadSize = 4 << 20
 	srcApp, srcTun := tcpLoopbackPair(t)
 	dstTun, dstApp := tcpLoopbackPair(t)
@@ -129,7 +116,6 @@ func TestSpliceIdleConnectionsHoldZeroPipes(t *testing.T) {
 		dstTun.Close()
 		doneCopy <- err
 	}()
-
 	go func() {
 		_, _ = srcApp.Write(want)
 		srcApp.(*net.TCPConn).CloseWrite()
@@ -150,24 +136,67 @@ func TestSpliceIdleConnectionsHoldZeroPipes(t *testing.T) {
 		t.Fatalf("payload sha256 mismatch")
 	}
 
-	if gotBytes := splicePipeBytes.Load(); gotBytes < int64(kernelPipeMaxSize()) {
-		t.Fatalf("expected full-size pipe allocation >= %d bytes, got %d", kernelPipeMaxSize(), gotBytes)
-	}
-
 	for _, c := range closers {
 		c.Close()
 	}
 	wg.Wait()
 }
 
-func TestSpliceBudgetFallbackAndRecovery(t *testing.T) {
-	runtime.GC()
-	time.Sleep(20 * time.Millisecond)
-	runtime.GC()
+func TestNativeSpliceGateIdleReclaim(t *testing.T) {
+	old := spliceIdleTimeoutNanos.Swap(int64(150 * time.Millisecond))
+	defer spliceIdleTimeoutNanos.Store(old)
 
-	budget := int64(kernelPipeMaxSize())
-	testPipeBudgetBytes.Store(budget)
-	defer testPipeBudgetBytes.Store(0)
+	srcApp, srcTun := tcpLoopbackPair(t)
+	dstTun, dstApp := tcpLoopbackPair(t)
+
+	const partSize = 512 << 10
+	part1 := bytes.Repeat([]byte("R"), partSize)
+	part2 := bytes.Repeat([]byte("S"), partSize)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := copyRaw(dstTun, srcTun)
+		dstTun.(*net.TCPConn).CloseWrite()
+		done <- err
+	}()
+
+	if _, err := srcApp.Write(part1); err != nil {
+		t.Fatalf("write part1: %v", err)
+	}
+	got1 := make([]byte, partSize)
+	if _, err := io.ReadFull(dstApp, got1); err != nil {
+		t.Fatalf("read part1: %v", err)
+	}
+	if !bytes.Equal(got1, part1) {
+		t.Fatalf("part1 mismatch")
+	}
+
+	// Wait past spliceIdleTimeout (150ms) so native splice slot is reclaimed.
+	deadline := time.Now().Add(2 * time.Second)
+	for activeSpliceSlots.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := activeSpliceSlots.Load(); got != 0 {
+		t.Fatalf("expected activeSpliceSlots=0 after idle reclaim, got %d", got)
+	}
+
+	if _, err := srcApp.Write(part2); err != nil {
+		t.Fatalf("write part2: %v", err)
+	}
+	srcApp.(*net.TCPConn).CloseWrite()
+
+	got2, err := io.ReadAll(dstApp)
+	if err != nil || !bytes.Equal(got2, part2) {
+		t.Fatalf("part2 mismatch: len=%d err=%v", len(got2), err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("copyRaw error: %v", err)
+	}
+}
+
+func TestNativeSpliceGateSlotCapFallback(t *testing.T) {
+	testSpliceSlotCap.Store(1)
+	defer testSpliceSlotCap.Store(0)
 
 	const (
 		streams     = 4
@@ -202,7 +231,6 @@ func TestSpliceBudgetFallbackAndRecovery(t *testing.T) {
 				}
 				copyDone <- nil
 			}()
-
 			go func() {
 				_, _ = srcApp.Write(payload)
 				srcApp.(*net.TCPConn).CloseWrite()
@@ -231,41 +259,116 @@ func TestSpliceBudgetFallbackAndRecovery(t *testing.T) {
 			t.Fatalf("concurrent fallback transfer failed: %v", err)
 		}
 	}
-	if used := splicePipeBytes.Load(); used > budget {
-		t.Fatalf("splicePipeBytes=%d exceeded budget=%d", used, budget)
+	if got := activeSpliceSlots.Load(); got != 0 {
+		t.Fatalf("expected activeSpliceSlots=0, got %d", got)
 	}
 }
 
-func TestCopyRawNExactAndEarlyEOF(t *testing.T) {
-	// Exact N with trailing bytes left intact on src.
-	srcApp, srcTun := tcpLoopbackPair(t)
-	dstTun, dstApp := tcpLoopbackPair(t)
+func TestNativeSpliceGatePauseDuringWarmupAndBulk(t *testing.T) {
+	runPauseCase := func(t *testing.T, firstSize int) {
+		t.Helper()
+		srcApp, srcTun := tcpLoopbackPair(t)
+		dstTun, dstApp := tcpLoopbackPair(t)
 
-	part1 := bytes.Repeat([]byte("A"), 128<<10)
-	part2 := []byte("TRAILING-DATA")
+		first := bytes.Repeat([]byte("P"), firstSize)
+		second := bytes.Repeat([]byte("Q"), 128<<10)
 
-	go func() {
-		_, _ = srcApp.Write(part1)
-		_, _ = srcApp.Write(part2)
+		if _, err := srcApp.Write(first); err != nil {
+			t.Fatalf("write first: %v", err)
+		}
+
+		var pauseReq atomic.Bool
+		type res struct {
+			n   int64
+			err error
+		}
+		resCh := make(chan res, 1)
+		go func() {
+			n, err := copyRawPausable(dstTun, srcTun, &pauseReq)
+			resCh <- res{n, err}
+		}()
+
+		gotFirst := make([]byte, len(first))
+		if _, err := io.ReadFull(dstApp, gotFirst); err != nil {
+			t.Fatalf("read first: %v", err)
+		}
+		if !bytes.Equal(gotFirst, first) {
+			t.Fatalf("first chunk mismatch")
+		}
+
+		pauseReq.Store(true)
+		if err := srcTun.SetReadDeadline(time.Now()); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		r1 := <-resCh
+		if !isTimeout(r1.err) {
+			t.Fatalf("expected timeout on pause, got n=%d err=%v", r1.n, r1.err)
+		}
+
+		pauseReq.Store(false)
+		if err := srcTun.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("clear SetReadDeadline: %v", err)
+		}
+		go func() {
+			n, err := copyRawPausable(dstTun, srcTun, &pauseReq)
+			dstTun.(*net.TCPConn).CloseWrite()
+			resCh <- res{n, err}
+		}()
+
+		if _, err := srcApp.Write(second); err != nil {
+			t.Fatalf("write second: %v", err)
+		}
 		srcApp.(*net.TCPConn).CloseWrite()
-	}()
 
-	gotN, err := copyRawN(dstTun, srcTun, int64(len(part1)))
-	if err != nil {
-		t.Fatalf("copyRawN exact failed: %v", err)
+		gotSecond, err := io.ReadAll(dstApp)
+		if err != nil || !bytes.Equal(gotSecond, second) {
+			t.Fatalf("second chunk mismatch: len=%d err=%v", len(gotSecond), err)
+		}
+		r2 := <-resCh
+		if r2.err != nil || r2.n != int64(len(second)) {
+			t.Fatalf("resume failed: n=%d err=%v", r2.n, r2.err)
+		}
 	}
-	if gotN != int64(len(part1)) {
-		t.Fatalf("copyRawN copied %d, want %d", gotN, len(part1))
-	}
-	dstTun.(*net.TCPConn).CloseWrite()
 
-	received, err := io.ReadAll(dstApp)
-	if err != nil || !bytes.Equal(received, part1) {
-		t.Fatalf("part1 mismatch: len=%d err=%v", len(received), err)
-	}
-	trailing, err := io.ReadAll(srcTun)
-	if err != nil || !bytes.Equal(trailing, part2) {
-		t.Fatalf("trailing mismatch: got=%q err=%v", trailing, err)
+	t.Run("warmup_phase_below_64KiB", func(t *testing.T) {
+		runPauseCase(t, 16<<10)
+	})
+	t.Run("bulk_phase_above_64KiB", func(t *testing.T) {
+		runPauseCase(t, 256<<10)
+	})
+}
+
+func TestCopyRawNExactAndEarlyEOF(t *testing.T) {
+	for _, size := range []int{16 << 10, 256 << 10} {
+		srcApp, srcTun := tcpLoopbackPair(t)
+		dstTun, dstApp := tcpLoopbackPair(t)
+
+		part1 := bytes.Repeat([]byte("A"), size)
+		part2 := []byte("TRAILING-DATA")
+
+		go func() {
+			_, _ = srcApp.Write(part1)
+			_, _ = srcApp.Write(part2)
+			srcApp.(*net.TCPConn).CloseWrite()
+		}()
+
+		gotN, err := copyRawN(dstTun, srcTun, int64(len(part1)))
+		if err != nil {
+			t.Fatalf("size=%d copyRawN exact failed: %v", size, err)
+		}
+		if gotN != int64(len(part1)) {
+			t.Fatalf("size=%d copyRawN copied %d, want %d", size, gotN, len(part1))
+		}
+		dstTun.(*net.TCPConn).CloseWrite()
+
+		received, err := io.ReadAll(dstApp)
+		if err != nil || !bytes.Equal(received, part1) {
+			t.Fatalf("size=%d part1 mismatch: len=%d err=%v", size, len(received), err)
+		}
+		trailing, err := io.ReadAll(srcTun)
+		if err != nil || !bytes.Equal(trailing, part2) {
+			t.Fatalf("size=%d trailing mismatch: got=%q err=%v", size, trailing, err)
+		}
 	}
 
 	// Early EOF before N must return io.EOF.
@@ -281,71 +384,6 @@ func TestCopyRawNExactAndEarlyEOF(t *testing.T) {
 	}
 }
 
-func TestCopyRawDeadlinePauseAndResume(t *testing.T) {
-	srcApp, srcTun := tcpLoopbackPair(t)
-	dstTun, dstApp := tcpLoopbackPair(t)
-
-	first := bytes.Repeat([]byte("B"), 64<<10)
-	second := bytes.Repeat([]byte("C"), 64<<10)
-
-	if _, err := srcApp.Write(first); err != nil {
-		t.Fatalf("write first: %v", err)
-	}
-
-	type copyRes struct {
-		n   int64
-		err error
-	}
-	resCh := make(chan copyRes, 1)
-	go func() {
-		n, err := copyRaw(dstTun, srcTun)
-		resCh <- copyRes{n, err}
-	}()
-
-	buf := make([]byte, len(first))
-	if _, err := io.ReadFull(dstApp, buf); err != nil {
-		t.Fatalf("read first: %v", err)
-	}
-	if !bytes.Equal(buf, first) {
-		t.Fatalf("first chunk mismatch")
-	}
-
-	// Pause via read deadline while copyRaw is parked.
-	if err := srcTun.SetReadDeadline(time.Now()); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	res := <-resCh
-	if !isTimeout(res.err) {
-		t.Fatalf("expected timeout error on pause, got n=%d err=%v", res.n, res.err)
-	}
-
-	// Clear deadline and resume cleanly.
-	if err := srcTun.SetReadDeadline(time.Time{}); err != nil {
-		t.Fatalf("clear SetReadDeadline: %v", err)
-	}
-	go func() {
-		n, err := copyRaw(dstTun, srcTun)
-		dstTun.(*net.TCPConn).CloseWrite()
-		resCh <- copyRes{n, err}
-	}()
-	if _, err := srcApp.Write(second); err != nil {
-		t.Fatalf("write second: %v", err)
-	}
-	srcApp.(*net.TCPConn).CloseWrite()
-
-	gotSecond, err := io.ReadAll(dstApp)
-	if err != nil {
-		t.Fatalf("read second: %v", err)
-	}
-	if !bytes.Equal(gotSecond, second) {
-		t.Fatalf("second chunk mismatch: len=%d", len(gotSecond))
-	}
-	res2 := <-resCh
-	if res2.err != nil || res2.n != int64(len(second)) {
-		t.Fatalf("resume copyRaw failed: n=%d err=%v", res2.n, res2.err)
-	}
-}
-
 func cpuTimeSec() float64 {
 	var ru unix.Rusage
 	if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
@@ -356,7 +394,7 @@ func cpuTimeSec() float64 {
 	return u + s
 }
 
-func runBenchTransfer(b *testing.B, idleConns int, useStdlib bool) {
+func runGateBenchTransfer(b *testing.B, idleConns int, useStdlib bool) {
 	b.Helper()
 	const totalBytes = 64 << 20
 
@@ -372,7 +410,7 @@ func runBenchTransfer(b *testing.B, idleConns int, useStdlib bool) {
 			if useStdlib {
 				_, _ = io.Copy(dst, src)
 			} else {
-				_, _ = spliceCopy(dst, src, -1)
+				_, _ = copyRaw(dst, src)
 			}
 		}(y, x)
 		go func(dst, src net.Conn) {
@@ -380,7 +418,7 @@ func runBenchTransfer(b *testing.B, idleConns int, useStdlib bool) {
 			if useStdlib {
 				_, _ = io.Copy(dst, src)
 			} else {
-				_, _ = spliceCopy(dst, src, -1)
+				_, _ = copyRaw(dst, src)
 			}
 		}(x, y)
 	}
@@ -404,7 +442,7 @@ func runBenchTransfer(b *testing.B, idleConns int, useStdlib bool) {
 			if useStdlib {
 				_, err = io.Copy(dstTun, srcTun)
 			} else {
-				_, err = spliceCopy(dstTun, srcTun, -1)
+				_, err = copyRaw(dstTun, srcTun)
 			}
 			dstTun.(*net.TCPConn).CloseWrite()
 			done <- err
@@ -444,22 +482,7 @@ func runBenchTransfer(b *testing.B, idleConns int, useStdlib bool) {
 	idleWg.Wait()
 }
 
-func BenchmarkSpliceVsStdlib(b *testing.B) {
-	b.Run("SpliceCopy_0Idle", func(b *testing.B) {
-		runBenchTransfer(b, 0, false)
-	})
-	b.Run("StdlibIOCopy_0Idle", func(b *testing.B) {
-		runBenchTransfer(b, 0, true)
-	})
-	b.Run("SpliceCopy_100Idle", func(b *testing.B) {
-		runBenchTransfer(b, 100, false)
-	})
-	b.Run("StdlibIOCopy_100Idle", func(b *testing.B) {
-		runBenchTransfer(b, 100, true)
-	})
-}
-
-func runSmallChunkBench(b *testing.B, useStdlib bool) {
+func runGateSmallChunkBench(b *testing.B, useStdlib bool) {
 	b.Helper()
 	const (
 		chunks    = 2000
@@ -483,7 +506,7 @@ func runSmallChunkBench(b *testing.B, useStdlib bool) {
 			if useStdlib {
 				_, err = io.Copy(dstTun, srcTun)
 			} else {
-				_, err = spliceCopy(dstTun, srcTun, -1)
+				_, err = copyRaw(dstTun, srcTun)
 			}
 			dstTun.(*net.TCPConn).CloseWrite()
 			done <- err
@@ -515,11 +538,23 @@ func runSmallChunkBench(b *testing.B, useStdlib bool) {
 	b.ReportMetric(mb*8.0/wallSec, "Mbps")
 }
 
-func BenchmarkSpliceSmallChunks(b *testing.B) {
-	b.Run("SpliceCopy_4KiB", func(b *testing.B) {
-		runSmallChunkBench(b, false)
+func BenchmarkNativeSpliceGateVsStdlib(b *testing.B) {
+	b.Run("Gate_0Idle", func(b *testing.B) {
+		runGateBenchTransfer(b, 0, false)
 	})
-	b.Run("StdlibIOCopy_4KiB", func(b *testing.B) {
-		runSmallChunkBench(b, true)
+	b.Run("Stdlib_0Idle", func(b *testing.B) {
+		runGateBenchTransfer(b, 0, true)
+	})
+	b.Run("Gate_100Idle", func(b *testing.B) {
+		runGateBenchTransfer(b, 100, false)
+	})
+	b.Run("Stdlib_100Idle", func(b *testing.B) {
+		runGateBenchTransfer(b, 100, true)
+	})
+	b.Run("Gate_4KiB", func(b *testing.B) {
+		runGateSmallChunkBench(b, false)
+	})
+	b.Run("Stdlib_4KiB", func(b *testing.B) {
+		runGateSmallChunkBench(b, true)
 	})
 }

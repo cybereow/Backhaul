@@ -171,3 +171,67 @@ func TestRawProbeTransient503PreservesVerified(t *testing.T) {
 	}
 	t.Fatalf("transient 503 cleared rawVerified(0) (attempts=%d, verified=%v)", attempts.Load(), c.rawVerified(0))
 }
+
+func TestRawProbeWakesImmediatelyOnControlReestablish(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, handlers.RawProbeSuffix) {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		attempts.Add(1)
+		netConn, brw, _, err := ws.UpgradeHTTP(r, w)
+		if err != nil {
+			return
+		}
+		wsConn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
+		defer wsConn.Close()
+		_ = wsConn.WriteMessage(network.TextMessage, []byte(handlers.RawProbeMsg))
+		left, raw := wsConn.Detach()
+		payload := []byte{0xF1, 0x01, 0x02, 0x03}
+		for len(payload) < handlers.RawProbeLen {
+			payload = append(payload, byte(len(payload)))
+		}
+		_, _ = raw.Write(payload)
+		echo := make([]byte, handlers.RawProbeLen+1)
+		_, _ = io.ReadFull(io.MultiReader(bytes.NewReader(left), raw), echo)
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	c := NewWSClient(ctx, &WsConfig{
+		RemoteAddr:       addr,
+		Mode:             config.WS,
+		DialTimeOut:      2 * time.Second,
+		KeepAlive:        5 * time.Second,
+		RetryInterval:    50 * time.Millisecond,
+		RawProbeInterval: 10 * time.Minute,
+		ConnPoolSize:     1,
+	}, logger)
+
+	c.gen.start(c.rawProbeLoop)
+	select {
+	case <-c.rawFirst:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial raw probe did not finish")
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected 1 initial probe, got %d", attempts.Load())
+	}
+
+	c.triggerRawProbe()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if attempts.Load() >= 2 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("triggerRawProbe did not run second probe promptly (attempts=%d)", attempts.Load())
+}

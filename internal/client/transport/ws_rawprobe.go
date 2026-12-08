@@ -24,6 +24,16 @@ import (
 // path that stopped carrying raw bytes.
 const defaultRawProbeInterval = 5 * time.Minute
 
+func (c *WsTransport) triggerRawProbe() {
+	if c.rawProbeWake == nil {
+		return
+	}
+	select {
+	case c.rawProbeWake <- struct{}{}:
+	default:
+	}
+}
+
 func (c *WsTransport) rawProbeLoop() {
 	ctx := c.ctx
 	interval := c.config.RawProbeInterval
@@ -48,13 +58,28 @@ func (c *WsTransport) rawProbeLoop() {
 	fails := 0
 	firstRound := true
 	for {
+		wokenByControl := false
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-c.rawProbeWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			wokenByControl = true
+		case <-timer.C:
 		}
-		if !firstRound && (!c.gov.canStartTunnel(time.Now()) || c.gov.failing()) {
-			wait = min(interval, 15*time.Second)
+		if !firstRound && (!c.gov.canStartTunnel(time.Now()) || (!wokenByControl && c.gov.failing())) {
+			if wokenByControl {
+				wait = time.Second
+			} else {
+				wait = min(interval, 15*time.Second)
+			}
 			continue
 		}
 		wasFirst := firstRound

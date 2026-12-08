@@ -436,9 +436,10 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 // socketMemoryBudget computes dynamic per-socket TCP receive window clamp and
 // send-queue low-water mark directly from live cgroup memory headroom and active
 // socket count. At low pressure, rcvClamp stays bounded by memLimit/32 and
-// sendLowat stays >= KernelPipeMaxSize() (so io.CopyN/splice is never starved
-// while runaway Send-Q buildup is capped at memLimit/64); under pressure (>75%)
-// both directions tighten proportionally across all active sockets.
+// sendLowat stays >= 2*KernelPipeMaxSize() (so 1 MiB io.CopyN/splice pipes
+// never wake early while runaway Send-Q buildup is capped at memLimit/64);
+// under pressure (>75%) both directions tighten proportionally across all active
+// sockets.
 func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sendLowat int) {
 	if memLimit <= 0 {
 		return 0, 0
@@ -470,7 +471,9 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 	if memUsed <= memLimit*3/4 {
 		perSocket := avail / int64(sockets)
 		rcvClamp = clampBounds(perSocket/2, tcpMinWindow, memLimit/32)
-		return rcvClamp, 0
+		minLowat := int64(handlers.KernelPipeMaxSize()) * 2
+		sendLowat = clampBounds(perSocket/4, minLowat, memLimit/64)
+		return rcvClamp, sendLowat
 	}
 	perDir := clampBounds(avail/int64(sockets)/2, tcpMinWindow, memLimit/32)
 	return perDir, perDir

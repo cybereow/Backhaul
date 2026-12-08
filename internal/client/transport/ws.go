@@ -65,6 +65,7 @@ type WsTransport struct {
 	// rawFirst is closed when the first round of raw probes has an answer.
 	rawFirst     chan struct{}
 	rawFirstOnce sync.Once
+	rawProbeWake chan struct{}
 	// rawFlows holds the raw flows that can be moved, by id, so that a connection
 	// the server hands over for a move finds its flow.
 	rawFlows    sync.Map
@@ -143,6 +144,7 @@ func NewWSClient(parentCtx context.Context, config *WsConfig, logger *logrus.Log
 	client.endpoints = buildEndpoints(config.RemoteAddrs, config.EdgeIPs, config.RemoteAddr, config.EdgeIP)
 	client.rawOKAt = make([]atomic.Int64, len(client.endpoints))
 	client.rawFirst = make(chan struct{})
+	client.rawProbeWake = make(chan struct{}, 1)
 	client.gov = newDialGovernor(!allEndpointsLoopback(client.endpoints), config.ConnPoolSize, len(client.endpoints), config.MaxDialRate)
 
 	return client
@@ -236,6 +238,7 @@ func (c *WsTransport) Restart() {
 	}
 	c.rawFirst = make(chan struct{})
 	c.rawFirstOnce = sync.Once{}
+	c.rawProbeWake = make(chan struct{}, 1)
 	c.gov.configure(!allEndpointsLoopback(c.endpoints), c.config.ConnPoolSize, len(c.endpoints), c.config.MaxDialRate)
 	c.controlFlow = make(chan struct{}, 100)
 	c.rawSwapMu.Lock()
@@ -616,6 +619,7 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 
 			c.config.TunnelStatus = fmt.Sprintf("Connected (%s)", c.config.Mode)
 			c.logger.Info("control channel re-established, pool preserved")
+			c.triggerRawProbe()
 
 			// Only the handler restarts here - poolMaintainer is still running
 			// under the same context and starting a second one would double the

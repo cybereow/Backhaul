@@ -431,15 +431,10 @@ func TestSocketMemoryBudget(t *testing.T) {
 		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
 	}
 	const podLimit = 200 << 20
-	// Low memory usage with 2 sockets: rcvClamp > 1 MiB (<= podLimit/16) and sendLowat bounded (<= podLimit/32)
-	rSingle, sSingle := socketMemoryBudget(podLimit, 50<<20, 2)
-	if rSingle <= 1<<20 || rSingle > podLimit/16 || sSingle <= 0 || sSingle > podLimit/32 {
-		t.Fatalf("low-pressure 2-socket budget = (%d, %d), want 1MiB < r <= %d and 0 < s <= %d", rSingle, sSingle, podLimit/16, podLimit/32)
-	}
-	// Low memory usage with many sockets: both directions stay bounded within available headroom
+	// Low memory usage (<= 75% of limit): sendLowat stays 0 so splice(2) is never starved
 	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 100)
-	if rLow <= 0 || sLow <= 0 || int64(100)*(int64(rLow)+int64(sLow)) > podLimit-50<<20 {
-		t.Fatalf("low-pressure 100-socket budget = (%d, %d), exceeds headroom", rLow, sLow)
+	if sLow != 0 || rLow <= 1<<20 {
+		t.Fatalf("low-pressure budget = (%d, %d), want r > 1 MiB and s == 0", rLow, sLow)
 	}
 	// High memory usage (> 75% of limit) + many sockets: both directions tighten (< 512 KB)
 	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
@@ -455,12 +450,17 @@ func TestSocketMemoryBudget(t *testing.T) {
 
 func TestSocketMemoryBudget16ConcurrentFlowsWithinLimit(t *testing.T) {
 	const podLimit = 190 << 20
-	const baseUsed = 20 << 20
 	const sockets = 16 * 2
-	r, s := socketMemoryBudget(podLimit, baseUsed, sockets)
-	total := int64(sockets) * (int64(r) + int64(s))
-	if total >= podLimit-baseUsed {
-		t.Fatalf("16 concurrent flows budget = (%d, %d), total=%d >= avail=%d", r, s, total, podLimit-baseUsed)
+	// Low pressure (20 MiB / 190 MiB): preserves full Gigabit BDP (r > 4 MiB, s == 0)
+	rLow, sLow := socketMemoryBudget(podLimit, 20<<20, sockets)
+	if rLow <= 4<<20 || sLow != 0 {
+		t.Fatalf("low-pressure 16-flow budget = (%d, %d), want r > 4 MiB and s == 0", rLow, sLow)
+	}
+	// High pressure (160 MiB / 190 MiB): total clamp stays within remaining 30 MiB headroom
+	rHigh, sHigh := socketMemoryBudget(podLimit, 160<<20, sockets)
+	totalHigh := int64(sockets) * (int64(rHigh) + int64(sHigh))
+	if totalHigh > podLimit-160<<20 {
+		t.Fatalf("high-pressure 16-flow budget = (%d, %d), total=%d > avail=%d", rHigh, sHigh, totalHigh, podLimit-160<<20)
 	}
 }
 

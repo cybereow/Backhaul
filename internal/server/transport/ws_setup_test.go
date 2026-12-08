@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gobwas/ws"
+	"github.com/musix/backhaul/internal/utils/handlers"
 	"github.com/musix/backhaul/internal/utils/network"
 	"github.com/sirupsen/logrus"
 )
@@ -431,10 +432,11 @@ func TestSocketMemoryBudget(t *testing.T) {
 		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
 	}
 	const podLimit = 200 << 20
-	// Low memory usage (2 sockets): rcvClamp > 4 MiB, sendLowat >= max(64 KiB, 2*KernelPipeMaxSize) and <= podLimit/64
+	// Low memory usage (2 sockets): rcvClamp > 2 MiB and <= podLimit/64, sendLowat bounded
 	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 2)
-	if rLow <= 4<<20 || sLow < 64<<10 || sLow > podLimit/64 {
-		t.Fatalf("low-pressure 2-socket budget = (%d, %d), want r > 4 MiB and 64 KiB <= s <= %d", rLow, sLow, podLimit/64)
+	maxLowat := max(int64(handlers.KernelPipeMaxSize())*2, podLimit/96)
+	if rLow <= 2<<20 || rLow > podLimit/64 || sLow < 64<<10 || int64(sLow) > maxLowat {
+		t.Fatalf("low-pressure 2-socket budget = (%d, %d), want 2MiB < r <= %d and 64KiB <= s <= %d", rLow, sLow, podLimit/64, maxLowat)
 	}
 	// High memory usage (> 75% of limit) + many sockets: both directions tighten (< 512 KB)
 	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
@@ -454,8 +456,13 @@ func TestSocketMemoryBudget16ConcurrentFlowsWithinLimit(t *testing.T) {
 	// Low pressure (20 MiB / 190 MiB): preserves Gigabit BDP (r > 2 MiB, s >= 64 KiB) while keeping total < 170 MiB headroom
 	rLow, sLow := socketMemoryBudget(podLimit, 20<<20, sockets)
 	totalLow := int64(sockets) * (int64(rLow) + int64(sLow))
-	if rLow <= 2<<20 || sLow < 64<<10 || sLow > podLimit/64 || totalLow >= podLimit-20<<20 {
+	if rLow <= 2<<20 || sLow < 64<<10 || totalLow >= podLimit-20<<20 {
 		t.Fatalf("low-pressure 16-flow budget = (%d, %d), total=%d", rLow, sLow, totalLow)
+	}
+	// t=0ms simultaneous burst: even if 16 flows open before splice promotion (liveSockets=2), 16*(r2+s2) < podLimit/2
+	r2, s2 := socketMemoryBudget(podLimit, 20<<20, 2)
+	if burst16 := int64(16) * (int64(r2) + int64(s2)); burst16 >= podLimit/2 {
+		t.Fatalf("t=0ms 16-flow burst = %d >= %d (r2=%d, s2=%d)", burst16, podLimit/2, r2, s2)
 	}
 	// High pressure (160 MiB / 190 MiB): total clamp stays within remaining 30 MiB headroom
 	rHigh, sHigh := socketMemoryBudget(podLimit, 160<<20, sockets)

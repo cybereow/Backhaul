@@ -470,12 +470,12 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 	}
 	if memUsed <= memLimit*3/4 {
 		perSocket := avail / int64(sockets)
-		rcvClamp = clampBounds(perSocket/2, tcpMinWindow, memLimit/32)
+		rcvClamp = clampBounds(perSocket/2, tcpMinWindow, memLimit/64)
 		minLowat := int64(handlers.KernelPipeMaxSize()) * 2
-		sendLowat = clampBounds(perSocket/4, minLowat, memLimit/64)
+		sendLowat = clampBounds(perSocket/4, minLowat, memLimit/96)
 		return rcvClamp, sendLowat
 	}
-	perDir := clampBounds(avail/int64(sockets)/2, tcpMinWindow, memLimit/32)
+	perDir := clampBounds(avail/int64(sockets)/2, tcpMinWindow, memLimit/64)
 	return perDir, perDir
 }
 
@@ -558,8 +558,9 @@ func (s *WsTransport) reclampAllFlowSockets(rcvClamp, sendLowat int) {
 }
 
 func (s *WsTransport) runContainerMemMonitor(g *wsGeneration) {
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	var prevSlots int64
 	for {
 		select {
 		case <-g.ctx.Done():
@@ -567,23 +568,25 @@ func (s *WsTransport) runContainerMemMonitor(g *wsGeneration) {
 		case <-ticker.C:
 		}
 		if atomic.LoadInt32(&s.activeFlows) == 0 {
+			prevSlots = 0
 			continue
 		}
+		slots := handlers.ActiveNativeSpliceSlots()
+		slotsGrew := slots > prevSlots
+		prevSlots = slots
 		rcvClamp, sendLowat, used := s.computeSocketBudget(true)
 		if rcvClamp <= 0 && sendLowat <= 0 {
 			continue
 		}
-		if used <= s.memLimit/2 {
-			s.memMu.Lock()
-			s.lastRcvClamp = 0
-			s.lastSendLowat = 0
-			s.memMu.Unlock()
+		if used <= s.memLimit/2 && !slotsGrew {
 			continue
 		}
 		s.memMu.Lock()
 		prevRcv, prevSend := s.lastRcvClamp, s.lastSendLowat
-		update := prevRcv == 0 || rcvClamp < prevRcv || sendLowat < prevSend
-		if update {
+		update := (used > s.memLimit/2 && prevRcv == 0) ||
+			(prevRcv > 0 && rcvClamp < prevRcv) ||
+			(prevSend > 0 && sendLowat < prevSend)
+		if update || prevRcv == 0 {
 			s.lastRcvClamp = rcvClamp
 			s.lastSendLowat = sendLowat
 		}

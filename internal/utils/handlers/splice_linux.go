@@ -18,11 +18,14 @@ import (
 )
 
 var (
-	pipeMaxOnce     sync.Once
-	pipeMaxSize     int
-	pipeSoftOnce    sync.Once
-	pipeSoftLimit   int64
-	splicePipeBytes atomic.Int64
+	pipeMaxOnce        sync.Once
+	pipeMaxSize        int
+	pipeSoftOnce       sync.Once
+	pipeSoftLimit      int64
+	pipeBudgetOnce     sync.Once
+	pipeBudgetBytes    int64
+	splicePipeBytes    atomic.Int64
+	minUsefulPipeBytes = int64(os.Getpagesize() * 2)
 
 	// Test-only overrides (0 in production).
 	testPipeBudgetBytes atomic.Int64
@@ -71,22 +74,25 @@ func kernelPipeSoftLimitBytes() int64 {
 
 // splicePipeBudgetBytes derives a safe process-wide pipe memory budget from
 // both the kernel's per-UID soft page limit (50% headroom) and the container's
-// cgroup memory limit (25%), whichever is tighter.
+// cgroup memory limit (25%), whichever is tighter, cached once after startup.
 func splicePipeBudgetBytes() int64 {
 	if v := testPipeBudgetBytes.Load(); v > 0 {
 		return v
 	}
-	var budget int64
-	if soft := kernelPipeSoftLimitBytes(); soft > 0 {
-		budget = soft / 2
-	}
-	if mem := proclimits.Read().Memory; mem > 0 {
-		memBudget := mem / 4
-		if budget == 0 || memBudget < budget {
-			budget = memBudget
+	pipeBudgetOnce.Do(func() {
+		var budget int64
+		if soft := kernelPipeSoftLimitBytes(); soft > 0 {
+			budget = soft / 2
 		}
-	}
-	return budget
+		if mem := proclimits.Read().Memory; mem > 0 {
+			memBudget := mem / 4
+			if budget == 0 || memBudget < budget {
+				budget = memBudget
+			}
+		}
+		pipeBudgetBytes = budget
+	})
+	return pipeBudgetBytes
 }
 
 type splicePipeFields struct {
@@ -141,14 +147,13 @@ func reservePipeBytes(want int64) bool {
 }
 
 func acquireSplicePipe() *splicePipe {
-	minUseful := int64(os.Getpagesize() * 2)
 	for {
 		v := splicePipePool.Get()
 		if v == nil {
 			break
 		}
 		p := v.(*splicePipe)
-		if !p.closed.Load() && p.cap > minUseful {
+		if !p.closed.Load() && p.cap > minUsefulPipeBytes {
 			return p
 		}
 		closePipe(p)
@@ -158,7 +163,7 @@ func acquireSplicePipe() *splicePipe {
 	if budget := splicePipeBudgetBytes(); budget > 0 && int64(targetCap) > budget {
 		targetCap = int(budget)
 	}
-	if int64(targetCap) <= minUseful || !reservePipeBytes(int64(targetCap)) {
+	if int64(targetCap) <= minUsefulPipeBytes || !reservePipeBytes(int64(targetCap)) {
 		return nil
 	}
 
@@ -179,7 +184,7 @@ func acquireSplicePipe() *splicePipe {
 		splicePipeBytes.Add(diff)
 	}
 
-	if int64(actual) <= minUseful {
+	if int64(actual) <= minUsefulPipeBytes {
 		_ = unix.Close(fds[0])
 		_ = unix.Close(fds[1])
 		splicePipeBytes.Add(-int64(actual))
@@ -201,7 +206,7 @@ func releaseSplicePipe(p *splicePipe, dirty bool) {
 	if p == nil {
 		return
 	}
-	if dirty || p.cap <= int64(os.Getpagesize()*2) {
+	if dirty || p.cap <= minUsefulPipeBytes {
 		closePipe(p)
 		return
 	}
@@ -264,50 +269,61 @@ func spliceCopy(dst, src net.Conn, limit int64) (int64, error) {
 		return pooledCopyN(dst, src, limit)
 	}
 
-	var written int64
-	remain := limit
+	var (
+		written  int64
+		remain   = limit
+		heldPipe *splicePipe
+		inPipe   int
+	)
+	defer func() {
+		if heldPipe != nil {
+			releaseSplicePipe(heldPipe, inPipe != 0)
+		}
+	}()
 
 	for limit < 0 || remain > 0 {
 		var (
-			heldPipe   *splicePipe
-			inPipe     int
 			rerr       error
 			eof        bool
 			budgetFull bool
 		)
 
 		rawErr := srcRaw.Read(func(sfd uintptr) bool {
-			p := acquireSplicePipe()
-			if p == nil {
-				budgetFull = true
-				return true
+			if heldPipe == nil {
+				heldPipe = acquireSplicePipe()
+				if heldPipe == nil {
+					budgetFull = true
+					return true
+				}
 			}
-			maxRead := int(p.cap)
+			maxRead := int(heldPipe.cap)
 			if remain >= 0 && int64(maxRead) > remain {
 				maxRead = int(remain)
 			}
 			for {
-				n, err := unix.Splice(int(sfd), nil, p.wfd, nil, maxRead, unix.SPLICE_F_NONBLOCK)
+				n, err := unix.Splice(int(sfd), nil, heldPipe.wfd, nil, maxRead, unix.SPLICE_F_NONBLOCK)
 				if err == unix.EINTR {
 					continue
 				}
 				if err == unix.EAGAIN {
 					// Release before parking in epoll_wait so idle connections hold zero pipes.
-					releaseSplicePipe(p, false)
+					releaseSplicePipe(heldPipe, false)
+					heldPipe = nil
 					return false
 				}
 				if err != nil {
-					releaseSplicePipe(p, false)
+					releaseSplicePipe(heldPipe, false)
+					heldPipe = nil
 					rerr = err
 					return true
 				}
 				if n == 0 {
-					releaseSplicePipe(p, false)
+					releaseSplicePipe(heldPipe, false)
+					heldPipe = nil
 					eof = true
 					return true
 				}
 				inPipe = int(n)
-				heldPipe = p
 				return true
 			}
 		})
@@ -371,13 +387,14 @@ func spliceCopy(dst, src net.Conn, limit int64) (int64, error) {
 			return true
 		})
 
-		releaseSplicePipe(heldPipe, inPipe != 0)
-		heldPipe = nil
-
 		if rawWerr != nil {
+			releaseSplicePipe(heldPipe, inPipe != 0)
+			heldPipe = nil
 			return written, rawWerr
 		}
 		if werr != nil {
+			releaseSplicePipe(heldPipe, inPipe != 0)
+			heldPipe = nil
 			return written, &net.OpError{Op: "splice", Net: "tcp", Err: werr}
 		}
 	}

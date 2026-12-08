@@ -458,3 +458,68 @@ func BenchmarkSpliceVsStdlib(b *testing.B) {
 		runBenchTransfer(b, 100, true)
 	})
 }
+
+func runSmallChunkBench(b *testing.B, useStdlib bool) {
+	b.Helper()
+	const (
+		chunks    = 2000
+		chunkSize = 4 << 10
+		total     = chunks * chunkSize
+	)
+	payload := bytes.Repeat([]byte{0x5A}, chunkSize)
+	b.ResetTimer()
+	cpuStart := cpuTimeSec()
+	wallStart := time.Now()
+
+	for i := 0; i < b.N; i++ {
+		srcApp, srcTun := tcpLoopbackPair(b)
+		dstTun, dstApp := tcpLoopbackPair(b)
+		if tc, ok := srcApp.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		done := make(chan error, 1)
+		go func() {
+			var err error
+			if useStdlib {
+				_, err = io.Copy(dstTun, srcTun)
+			} else {
+				_, err = spliceCopy(dstTun, srcTun, -1)
+			}
+			dstTun.(*net.TCPConn).CloseWrite()
+			done <- err
+		}()
+		go func() {
+			for c := 0; c < chunks; c++ {
+				if _, err := srcApp.Write(payload); err != nil {
+					return
+				}
+				if c%4 == 0 {
+					runtime.Gosched()
+				}
+			}
+			srcApp.(*net.TCPConn).CloseWrite()
+		}()
+		if _, err := io.Copy(io.Discard, dstApp); err != nil {
+			b.Fatalf("read discard: %v", err)
+		}
+		if err := <-done; err != nil {
+			b.Fatalf("transfer: %v", err)
+		}
+	}
+
+	wallSec := time.Since(wallStart).Seconds()
+	cpuSec := cpuTimeSec() - cpuStart
+	mb := float64(total*b.N) / 1e6
+	b.StopTimer()
+	b.ReportMetric(cpuSec*1000.0/mb, "ms_cpu/MB")
+	b.ReportMetric(mb*8.0/wallSec, "Mbps")
+}
+
+func BenchmarkSpliceSmallChunks(b *testing.B) {
+	b.Run("SpliceCopy_4KiB", func(b *testing.B) {
+		runSmallChunkBench(b, false)
+	})
+	b.Run("StdlibIOCopy_4KiB", func(b *testing.B) {
+		runSmallChunkBench(b, true)
+	})
+}

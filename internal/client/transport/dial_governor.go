@@ -304,10 +304,14 @@ func isRateOrTimeoutErr(err error) bool {
 		return true
 	}
 	var httpErr *network.DialHTTPError
-	if errors.As(err, &httpErr) && httpErr.StatusCode == 503 {
+	if errors.As(err, &httpErr) && (httpErr.StatusCode == 502 || httpErr.StatusCode == 503 || httpErr.StatusCode == 504) {
 		return true
 	}
-	return err != nil && strings.Contains(err.Error(), "503")
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "502") || strings.Contains(msg, "503") || strings.Contains(msg, "504")
 }
 
 func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {

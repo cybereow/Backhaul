@@ -223,3 +223,11 @@ func TestDialGovernorStepwiseFailureRecovery(t *testing.T) {
 		t.Fatalf("after 4th success, failures=%d failing=%v, want 0 and false", g.failures, g.failing())
 	}
 }
+
+func TestDialGovernor502TriggersSharedBackoff(t *testing.T) {
+	g := newDialGovernor(true, 16, 1, 0)
+	wait := g.onFailure(time.Now(), errors.New("websocket dial failed: unexpected HTTP response status: 502"))
+	if wait <= 0 {
+		t.Fatalf("502 wait = %v, want > 0", wait)
+	}
+}

@@ -431,10 +431,10 @@ func TestSocketMemoryBudget(t *testing.T) {
 		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
 	}
 	const podLimit = 200 << 20
-	// Low memory usage (<= 75% of limit): sendLowat stays 0 so splice(2) is never starved
-	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 100)
-	if sLow != 0 || rLow <= 1<<20 {
-		t.Fatalf("low-pressure budget = (%d, %d), want r > 1 MiB and s == 0", rLow, sLow)
+	// Low memory usage (2 sockets): rcvClamp > 4 MiB, sendLowat >= max(64 KiB, KernelPipeMaxSize) and <= podLimit/64
+	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 2)
+	if rLow <= 4<<20 || sLow < 64<<10 || sLow > podLimit/64 {
+		t.Fatalf("low-pressure 2-socket budget = (%d, %d), want r > 4 MiB and 64 KiB <= s <= %d", rLow, sLow, podLimit/64)
 	}
 	// High memory usage (> 75% of limit) + many sockets: both directions tighten (< 512 KB)
 	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
@@ -451,10 +451,11 @@ func TestSocketMemoryBudget(t *testing.T) {
 func TestSocketMemoryBudget16ConcurrentFlowsWithinLimit(t *testing.T) {
 	const podLimit = 190 << 20
 	const sockets = 16 * 2
-	// Low pressure (20 MiB / 190 MiB): preserves full Gigabit BDP (r > 4 MiB, s == 0)
+	// Low pressure (20 MiB / 190 MiB): preserves Gigabit BDP (r > 2 MiB) while keeping total < 170 MiB headroom
 	rLow, sLow := socketMemoryBudget(podLimit, 20<<20, sockets)
-	if rLow <= 4<<20 || sLow != 0 {
-		t.Fatalf("low-pressure 16-flow budget = (%d, %d), want r > 4 MiB and s == 0", rLow, sLow)
+	totalLow := int64(sockets) * (int64(rLow) + int64(sLow))
+	if rLow <= 2<<20 || sLow < 64<<10 || totalLow >= podLimit-20<<20 {
+		t.Fatalf("low-pressure 16-flow budget = (%d, %d), total=%d", rLow, sLow, totalLow)
 	}
 	// High pressure (160 MiB / 190 MiB): total clamp stays within remaining 30 MiB headroom
 	rHigh, sHigh := socketMemoryBudget(podLimit, 160<<20, sockets)

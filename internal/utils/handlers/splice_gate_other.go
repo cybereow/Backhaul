@@ -19,3 +19,8 @@ func copyTCPNativeSplice(dst, src *net.TCPConn, limit int64, _ *atomic.Bool) (in
 func ActiveNativeSpliceSlots() int64 {
 	return 0
 }
+
+// KernelPipeMaxSize reports the host kernel's pipe-max-size in bytes (0 on non-Linux).
+func KernelPipeMaxSize() int {
+	return 0
+}

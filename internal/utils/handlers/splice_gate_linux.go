@@ -87,7 +87,7 @@ func KernelPipeMaxSize() int {
 
 // maxNativeSpliceSlots derives the maximum number of concurrent native
 // internal/poll.Splice operations allowed so Go's splicePipePool stays well
-// below fs.pipe-user-pages-soft (50% headroom) and container memory (12.5%).
+// below fs.pipe-user-pages-soft (50% headroom) and container memory (25%).
 func maxNativeSpliceSlots() int64 {
 	if v := testSpliceSlotCap.Load(); v > 0 {
 		return v
@@ -98,7 +98,7 @@ func maxNativeSpliceSlots() int64 {
 			budget = soft / 2
 		}
 		if mem := proclimits.Read().Memory; mem > 0 {
-			memBudget := mem / 8
+			memBudget := mem / 4
 			if budget == 0 || memBudget < budget {
 				budget = memBudget
 			}

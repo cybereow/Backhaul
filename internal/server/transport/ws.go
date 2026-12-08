@@ -470,9 +470,7 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 	if memUsed <= memLimit*3/4 {
 		perSocket := avail / int64(sockets)
 		rcvClamp = clampBounds(perSocket/2, tcpMinWindow, memLimit/32)
-		minLowat := int64(handlers.KernelPipeMaxSize())
-		sendLowat = clampBounds(perSocket/4, minLowat, memLimit/64)
-		return rcvClamp, sendLowat
+		return rcvClamp, 0
 	}
 	perDir := clampBounds(avail/int64(sockets)/2, tcpMinWindow, memLimit/32)
 	return perDir, perDir

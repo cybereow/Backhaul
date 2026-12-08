@@ -73,11 +73,15 @@ type WsTransport struct {
 	retireMu   sync.Mutex
 	lastRetire time.Time
 
-	memLimit    int64
-	memLimitSet atomic.Bool
-	memMu       sync.Mutex
-	lastMemAt   time.Time
-	lastMemUsed int64
+	memLimit        int64
+	memLimitSet     atomic.Bool
+	memMu           sync.Mutex
+	lastMemAt       time.Time
+	lastMemUsed     int64
+	lastRcvClamp    int
+	lastSendLowat   int
+	memWatchStarted atomic.Bool
+	flowSockets     sync.Map
 }
 
 type WsConfig struct {
@@ -229,6 +233,7 @@ func (s *WsTransport) Restart() {
 	s.config.TunnelStatus = ""
 	atomic.StoreInt32(&s.activeFlows, 0)
 	s.bulkFlows.Store(0)
+	s.memWatchStarted.Store(false)
 	s.framedFallbackWarned.Store(false)
 
 	s.Start()
@@ -430,10 +435,9 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 
 // socketMemoryBudget computes dynamic per-socket TCP receive window clamp and
 // send-queue low-water mark directly from live cgroup memory headroom and active
-// socket count. When memory usage is within 3/4 of the container limit
-// (matching proclimits.memoryShare / GOMEMLIMIT), sendLowat stays 0 so lingering
-// idle flows never starve splice(2); under actual memory pressure both
-// directions tighten proportionally.
+// socket count. Both directions stay bounded whenever container memory is
+// limited so sudden downstream stalls during high-throughput bursts cannot blow
+// past the cgroup ceiling, while tightening proportionally under pressure.
 func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sendLowat int) {
 	if memLimit <= 0 {
 		return 0, 0
@@ -444,11 +448,14 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 	}
 	sockets := max(2, liveSockets)
 	const tcpMinWindow = 64 << 10 // Linux TCP minimum viable window floor
-	clampVal := func(v int64) int {
+	clampTo := func(v, maxCap int64) int {
+		if maxCap < tcpMinWindow {
+			maxCap = tcpMinWindow
+		}
 		if v < tcpMinWindow {
 			v = tcpMinWindow
 		}
-		if maxCap := memLimit / 2; v > maxCap {
+		if v > maxCap {
 			v = maxCap
 		}
 		if v > math.MaxInt32 {
@@ -457,13 +464,35 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 		return int(v)
 	}
 	if memUsed <= memLimit*3/4 {
-		return clampVal(avail / int64(sockets)), 0
+		perSocket := avail / int64(sockets)
+		rcvClamp = clampTo(perSocket/2, memLimit/16)
+		sendLowat = clampTo(perSocket/4, memLimit/32)
+		return rcvClamp, sendLowat
 	}
-	perDir := clampVal(avail / int64(sockets) / 2)
+	perDir := clampTo(avail/int64(sockets)/2, memLimit/16)
 	return perDir, perDir
 }
 
-func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
+type flowSocketEntry struct {
+	mu     sync.Mutex
+	tunnel net.Conn
+	user   net.Conn
+}
+
+func (e *flowSocketEntry) setTunnel(c net.Conn) {
+	e.mu.Lock()
+	e.tunnel = c
+	e.mu.Unlock()
+}
+
+func (e *flowSocketEntry) conns() (net.Conn, net.Conn) {
+	e.mu.Lock()
+	t, u := e.tunnel, e.user
+	e.mu.Unlock()
+	return t, u
+}
+
+func (s *WsTransport) ensureMemLimit() int64 {
 	if !s.memLimitSet.Load() {
 		s.memMu.Lock()
 		if !s.memLimitSet.Load() {
@@ -475,25 +504,143 @@ func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
 		}
 		s.memMu.Unlock()
 	}
-	if s.memLimit <= 0 {
-		return
+	return s.memLimit
+}
+
+func (s *WsTransport) computeSocketBudget(forceRefresh bool) (rcvClamp, sendLowat int, used int64) {
+	if s.ensureMemLimit() <= 0 {
+		return 0, 0, 0
 	}
 	s.memMu.Lock()
 	now := time.Now()
-	if s.lastMemAt.IsZero() || now.Sub(s.lastMemAt) >= 200*time.Millisecond {
+	if forceRefresh || s.lastMemAt.IsZero() || now.Sub(s.lastMemAt) >= 200*time.Millisecond {
 		s.lastMemUsed = proclimits.MemoryUsage()
 		s.lastMemAt = now
 	}
-	used := s.lastMemUsed
+	used = s.lastMemUsed
 	s.memMu.Unlock()
 
-	var liveSockets int
-	if used <= s.memLimit*3/4 {
-		liveSockets = max(2, (int(s.bulkFlows.Load())+1)*2)
-	} else {
-		liveSockets = max(2, int(atomic.LoadInt32(&s.activeFlows))*2)
+	effectiveFlows := max(1, max(int(atomic.LoadInt32(&s.activeFlows)), max(int(s.bulkFlows.Load()), (int(handlers.ActiveNativeSpliceSlots())+1)/2)))
+	liveSockets := effectiveFlows * 2
+	rcvClamp, sendLowat = socketMemoryBudget(s.memLimit, used, liveSockets)
+	return rcvClamp, sendLowat, used
+}
+
+func (s *WsTransport) reclampAllFlowSockets(rcvClamp, sendLowat int) {
+	if rcvClamp <= 0 && sendLowat <= 0 {
+		return
 	}
-	rcvClamp, sendLowat := socketMemoryBudget(s.memLimit, used, liveSockets)
+	s.flowSockets.Range(func(k, _ any) bool {
+		entry, ok := k.(*flowSocketEntry)
+		if !ok || entry == nil {
+			return true
+		}
+		t, u := entry.conns()
+		if t != nil {
+			network.ClampContainerSocket(t, rcvClamp, sendLowat)
+		}
+		if u != nil {
+			network.ClampContainerSocket(u, rcvClamp, sendLowat)
+		}
+		return true
+	})
+}
+
+func budgetTightenedSignificantly(prev, cur int, highPressure bool) bool {
+	if cur <= 0 {
+		return false
+	}
+	if prev <= 0 {
+		return true
+	}
+	if highPressure && cur < prev {
+		return true
+	}
+	diff := prev - cur
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff*5 >= prev // >= 20% change
+}
+
+func (s *WsTransport) runContainerMemMonitor(g *wsGeneration) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if atomic.LoadInt32(&s.activeFlows) == 0 {
+			continue
+		}
+		rcvClamp, sendLowat, used := s.computeSocketBudget(true)
+		if rcvClamp <= 0 && sendLowat <= 0 {
+			continue
+		}
+		highPressure := used > s.memLimit/2
+		s.memMu.Lock()
+		prevRcv, prevSend := s.lastRcvClamp, s.lastSendLowat
+		update := budgetTightenedSignificantly(prevRcv, rcvClamp, highPressure) ||
+			budgetTightenedSignificantly(prevSend, sendLowat, highPressure)
+		if update {
+			s.lastRcvClamp = rcvClamp
+			s.lastSendLowat = sendLowat
+		}
+		s.memMu.Unlock()
+		if update {
+			s.reclampAllFlowSockets(rcvClamp, sendLowat)
+		}
+	}
+}
+
+func (s *WsTransport) registerFlowSockets(g *wsGeneration, tunnel, user net.Conn) *flowSocketEntry {
+	entry := &flowSocketEntry{tunnel: tunnel, user: user}
+	s.flowSockets.Store(entry, struct{}{})
+
+	if s.ensureMemLimit() <= 0 {
+		return entry
+	}
+	if g != nil && s.memWatchStarted.CompareAndSwap(false, true) {
+		g.start(func() { s.runContainerMemMonitor(g) })
+	}
+
+	rcvClamp, sendLowat, _ := s.computeSocketBudget(false)
+	for _, c := range []net.Conn{tunnel, user} {
+		if c != nil {
+			network.ClampContainerSocket(c, rcvClamp, sendLowat)
+		}
+	}
+
+	s.memMu.Lock()
+	prevRcv, prevSend := s.lastRcvClamp, s.lastSendLowat
+	tightened := (prevRcv > 0 && rcvClamp < prevRcv) || (prevSend > 0 && sendLowat < prevSend)
+	if prevRcv == 0 || rcvClamp < prevRcv {
+		s.lastRcvClamp = rcvClamp
+	}
+	if prevSend == 0 || sendLowat < prevSend {
+		s.lastSendLowat = sendLowat
+	}
+	s.memMu.Unlock()
+
+	if tightened {
+		s.reclampAllFlowSockets(rcvClamp, sendLowat)
+	}
+	return entry
+}
+
+func (s *WsTransport) unregisterFlowSockets(entry *flowSocketEntry) {
+	if entry != nil {
+		s.flowSockets.Delete(entry)
+	}
+}
+
+func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
+	rcvClamp, sendLowat, _ := s.computeSocketBudget(false)
+	if rcvClamp <= 0 && sendLowat <= 0 {
+		return
+	}
 	for _, c := range conns {
 		if c != nil {
 			network.ClampContainerSocket(c, rcvClamp, sendLowat)
@@ -599,7 +746,18 @@ func (s *WsTransport) tunnelListener() {
 				s.logger.Errorf("failed to upgrade connection from %s: %v", r.RemoteAddr, err)
 				return
 			}
-			network.TuneConnForce(netConn, s.config.SO_RCVBUF, s.config.SO_SNDBUF, s.config.Nodelay, s.config.KeepAlive)
+			rcvBuf, sndBuf := s.config.SO_RCVBUF, s.config.SO_SNDBUF
+			if s.ensureMemLimit() > 0 {
+				if capBytes := proclimits.SocketBufferCap(); capBytes > 0 {
+					if rcvBuf > capBytes {
+						rcvBuf = capBytes
+					}
+					if sndBuf > capBytes {
+						sndBuf = capBytes
+					}
+				}
+			}
+			network.TuneConnForce(netConn, rcvBuf, sndBuf, s.config.Nodelay, s.config.KeepAlive)
 			conn := network.NewWebSocketConn(netConn, ws.StateServerSide, brw.Reader)
 
 			if r.URL.Path == channelPath {
@@ -1124,11 +1282,12 @@ func (s *WsTransport) handleLoop() {
 					tunnelConn, userConn, bornAt := tunnelConnection.conn, localConn.conn, tunnelConnection.born
 					remoteTarget := localConn.remoteAddr
 					atomic.AddInt32(&s.activeFlows, 1)
-					s.clampActiveFlowSockets(tunnelConn.NetConn(), userConn)
+					flowEntry := s.registerFlowSockets(g, tunnelConn.NetConn(), userConn)
 					if !g.start(func() {
 						defer atomic.AddInt32(&s.activeFlows, -1)
+						defer s.unregisterFlowSockets(flowEntry)
 						if raw3ID != 0 {
-							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant, allowOffload)
+							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant, allowOffload, flowEntry)
 							return
 						}
 						defer g.release(tunnelConn)
@@ -1148,7 +1307,7 @@ func (s *WsTransport) handleLoop() {
 								s.logger.Tracef("raw flow %s can be moved (connection born %s ago)", flowID, time.Since(bornAt).Round(time.Millisecond))
 								s.flows.Store(flowID, flow)
 								defer s.flows.Delete(flowID)
-								g.start(func() { s.resumeLoop(ctx, g, flow) })
+								g.start(func() { s.resumeLoop(ctx, g, flow, flowEntry) })
 							}
 							flow.Run()
 							return
@@ -1158,6 +1317,7 @@ func (s *WsTransport) handleLoop() {
 						// Stopped: nobody will serve this flow.
 						raw3Grant.Release()
 						atomic.AddInt32(&s.activeFlows, -1)
+						s.unregisterFlowSockets(flowEntry)
 						tunnelConn.Close()
 						g.release(tunnelConn)
 						userConn.Close()

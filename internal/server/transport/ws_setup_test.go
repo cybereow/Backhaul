@@ -431,12 +431,17 @@ func TestSocketMemoryBudget(t *testing.T) {
 		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
 	}
 	const podLimit = 200 << 20
-	// Low memory usage (<= 50% of limit), even with many idle flows: sendLowat stays 0
-	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 100)
-	if sLow != 0 || rLow <= 1<<20 {
-		t.Fatalf("low-pressure budget = (%d, %d), want r > 1 MiB and s == 0", rLow, sLow)
+	// Low memory usage with 2 sockets: rcvClamp > 1 MiB (<= podLimit/16) and sendLowat bounded (<= podLimit/32)
+	rSingle, sSingle := socketMemoryBudget(podLimit, 50<<20, 2)
+	if rSingle <= 1<<20 || rSingle > podLimit/16 || sSingle <= 0 || sSingle > podLimit/32 {
+		t.Fatalf("low-pressure 2-socket budget = (%d, %d), want 1MiB < r <= %d and 0 < s <= %d", rSingle, sSingle, podLimit/16, podLimit/32)
 	}
-	// High memory usage (> 50% of limit) + many sockets: both directions tighten (< 512 KB)
+	// Low memory usage with many sockets: both directions stay bounded within available headroom
+	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 100)
+	if rLow <= 0 || sLow <= 0 || int64(100)*(int64(rLow)+int64(sLow)) > podLimit-50<<20 {
+		t.Fatalf("low-pressure 100-socket budget = (%d, %d), exceeds headroom", rLow, sLow)
+	}
+	// High memory usage (> 75% of limit) + many sockets: both directions tighten (< 512 KB)
 	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
 	if rHigh >= 512<<10 || sHigh >= 512<<10 || rHigh < 64<<10 || sHigh != rHigh {
 		t.Fatalf("high-pressure budget out of range: r=%d s=%d", rHigh, sHigh)
@@ -445,6 +450,17 @@ func TestSocketMemoryBudget(t *testing.T) {
 	rMin, sMin := socketMemoryBudget(podLimit, podLimit+10<<20, 50)
 	if rMin != 64<<10 || sMin != 64<<10 {
 		t.Fatalf("exhausted memory budget = (%d, %d), want (65536, 65536)", rMin, sMin)
+	}
+}
+
+func TestSocketMemoryBudget16ConcurrentFlowsWithinLimit(t *testing.T) {
+	const podLimit = 190 << 20
+	const baseUsed = 20 << 20
+	const sockets = 16 * 2
+	r, s := socketMemoryBudget(podLimit, baseUsed, sockets)
+	total := int64(sockets) * (int64(r) + int64(s))
+	if total >= podLimit-baseUsed {
+		t.Fatalf("16 concurrent flows budget = (%d, %d), total=%d >= avail=%d", r, s, total, podLimit-baseUsed)
 	}
 }
 

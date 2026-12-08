@@ -13,3 +13,9 @@ func copyTCPNativeSplice(dst, src *net.TCPConn, limit int64, _ *atomic.Bool) (in
 	}
 	return pooledCopyN(dst, src, limit)
 }
+
+// ActiveNativeSpliceSlots reports how many native splice slots are currently
+// checked out.
+func ActiveNativeSpliceSlots() int64 {
+	return 0
+}

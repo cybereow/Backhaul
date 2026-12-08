@@ -127,6 +127,12 @@ func releaseSpliceSlot() {
 	activeSpliceSlots.Add(-1)
 }
 
+// ActiveNativeSpliceSlots reports how many native splice slots are currently
+// checked out.
+func ActiveNativeSpliceSlots() int64 {
+	return activeSpliceSlots.Load()
+}
+
 func pooledCopyNChunk(dst, src net.Conn, n int64) (written int64, eof bool, err error) {
 	if n <= 0 {
 		return 0, false, nil

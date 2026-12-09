@@ -249,8 +249,9 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 			return fmt.Errorf("%w: skipped during dial backoff/pacing", errRawProbeTransient)
 		}
 	}
+	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
-	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
+	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	releaseGov()
 	if err != nil {
 		if isRawProbeUnsupportedHTTP(err) {
@@ -258,7 +259,7 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 			return fmt.Errorf("%w: %v", errRawProbeUnsupported, err)
 		}
 		if ctx.Err() == nil && c.gov.isEnabled() {
-			c.gov.onFailure(time.Now(), err)
+			c.gov.onDialFailure(dialStart, time.Now(), err)
 		} else {
 			c.gov.cancelProbe(isProbe)
 		}

@@ -606,7 +606,7 @@ func (c *WsMuxTransport) channelDialer() {
 			if err != nil {
 				var wait time.Duration
 				if ctx.Err() == nil {
-					wait = c.gov.onFailure(time.Now(), err)
+					wait = c.gov.onDialFailure(dialStart, time.Now(), err)
 				} else {
 					c.gov.cancelProbe(isProbe)
 				}
@@ -973,8 +973,9 @@ func (c *WsMuxTransport) reconnectControl(old *network.WebSocketConn, oldDone <-
 		// retry=1: the dialer's own retry loop would spend most of the window
 		// backing off against one endpoint, and each failure is worth logging.
 		ep := c.nextEndpoint()
+		dialTimeout := max(c.gov.dialTimeout(c.config.DialTimeOut), c.config.DialTimeOut/2)
 		dialStart := time.Now()
-		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
+		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", dialTimeout, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
 		rel()
 		if err == nil {
 			c.gov.onSuccess(time.Now(), time.Since(dialStart))
@@ -998,7 +999,7 @@ func (c *WsMuxTransport) reconnectControl(old *network.WebSocketConn, oldDone <-
 
 		var wait time.Duration
 		if ctx.Err() == nil {
-			wait = c.gov.onFailure(time.Now(), err)
+			wait = c.gov.onDialFailure(dialStart, time.Now(), err)
 		} else {
 			c.gov.cancelProbe(isProbe)
 		}
@@ -1038,10 +1039,11 @@ func (c *WsMuxTransport) tunnelDialer() {
 	round := c.endpointRound()
 	var tunnelWSConn *network.WebSocketConn
 	var err error
+	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
 	for _, ep := range round {
 		c.logger.Debugf("initiating new %s tunnel connection to address %s", c.config.Mode, ep.addr)
-		tunnelWSConn, err = network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/tunnel", c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
+		tunnelWSConn, err = network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/tunnel", dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
 		if err == nil {
 			break
 		}
@@ -1054,7 +1056,7 @@ func (c *WsMuxTransport) tunnelDialer() {
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)
 		if ctx.Err() == nil {
-			c.gov.onFailure(time.Now(), err)
+			c.gov.onDialFailure(dialStart, time.Now(), err)
 		} else {
 			c.gov.cancelProbe(isProbe)
 		}

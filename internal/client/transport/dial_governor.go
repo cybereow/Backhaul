@@ -48,13 +48,15 @@ type dialGovernor struct {
 	srtt         time.Duration
 	minDialRTT   time.Duration
 	minRTTAt     time.Time
-	inFlight     int
-	nextAt       time.Time
-	backoffUntil time.Time
-	failures     int
-	lastFailAt   time.Time
-	probing      bool
-	wake         chan struct{}
+	inFlight        int
+	nextAt          time.Time
+	backoffUntil    time.Time
+	failures        int
+	upgradeTimeouts int
+	lastFailAt      time.Time
+	lastSuccessAt   time.Time
+	probing         bool
+	wake            chan struct{}
 }
 
 func computeGovernorBounds(poolSize, numEndpoints int, maxDialRate float64) (initCwnd, maxCwnd, initRate, maxRate float64) {
@@ -124,7 +126,9 @@ func (g *dialGovernor) configure(enabled bool, poolSize, numEndpoints int, maxDi
 	g.nextAt = time.Time{}
 	g.backoffUntil = time.Time{}
 	g.failures = 0
+	g.upgradeTimeouts = 0
 	g.lastFailAt = time.Time{}
+	g.lastSuccessAt = time.Time{}
 	g.probing = false
 	g.notifyLocked()
 	g.mu.Unlock()
@@ -163,10 +167,40 @@ func (g *dialGovernor) reset() {
 	g.nextAt = time.Time{}
 	g.backoffUntil = time.Time{}
 	g.failures = 0
+	g.upgradeTimeouts = 0
 	g.lastFailAt = time.Time{}
+	g.lastSuccessAt = time.Time{}
 	g.probing = false
 	g.notifyLocked()
 	g.mu.Unlock()
+}
+
+// dialTimeout computes an adaptive per-dial timeout from live handshake RTT
+// signals, bounded below by configured/4 and above by configured. During
+// failure streaks it doubles back toward configured so slow but valid edges
+// still have room to answer.
+func (g *dialGovernor) dialTimeout(configured time.Duration) time.Duration {
+	if !g.isEnabled() || configured <= 0 {
+		return configured
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.srtt <= 0 {
+		return configured
+	}
+	base := max(g.srtt*8, g.minDialRTT*10)
+	floor := configured / 4
+	if base < floor {
+		base = floor
+	}
+	streak := g.failures + g.upgradeTimeouts
+	if streak > 0 {
+		base <<= min(streak, 2)
+	}
+	if base > configured {
+		base = configured
+	}
+	return base
 }
 
 func (g *dialGovernor) failing() bool {
@@ -229,6 +263,8 @@ func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
 	defer g.mu.Unlock()
 
 	g.probing = false
+	g.lastSuccessAt = now
+	g.upgradeTimeouts = 0
 	if dialDur > 0 {
 		if g.minDialRTT == 0 || dialDur < g.minDialRTT || now.Sub(g.minRTTAt) > minRTTWindow {
 			g.minDialRTT = dialDur
@@ -314,7 +350,16 @@ func isRateOrTimeoutErr(err error) bool {
 	return strings.Contains(msg, "502") || strings.Contains(msg, "503") || strings.Contains(msg, "504")
 }
 
+func isUpgradeTimeoutErr(err error) bool {
+	var ue *network.DialUpgradeTimeoutError
+	return errors.As(err, &ue)
+}
+
 func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
+	return g.onDialFailure(time.Time{}, now, err)
+}
+
+func (g *dialGovernor) onDialFailure(dialStart, now time.Time, err error) time.Duration {
 	if !g.isEnabled() {
 		return 0
 	}
@@ -322,25 +367,55 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 	defer g.mu.Unlock()
 
 	g.probing = false
-	if g.lastFailAt.IsZero() || now.Sub(g.lastFailAt) >= time.Second {
-		if g.cwnd > 1.0 {
-			g.ssthresh = max(1.0, g.cwnd*0.5)
-		}
-		g.cwnd = 1.0
-		g.currentRate = max(0.5, g.currentRate*0.5)
-		g.maxRate = max(1.0, min(g.maxRate, g.currentRate*2.0))
-		g.failures++
-		if g.failures > 6 {
-			g.failures = 6
-		}
-		g.lastFailAt = now
-	}
 
 	var retryAfter time.Duration
 	var httpErr *network.DialHTTPError
 	if errors.As(err, &httpErr) && httpErr.RetryAfter > 0 {
 		retryAfter = httpErr.RetryAfter
 	}
+
+	alreadyReacted := !g.lastFailAt.IsZero() && (now.Sub(g.lastFailAt) < time.Second || (!dialStart.IsZero() && dialStart.Before(g.lastFailAt)))
+	if alreadyReacted {
+		if retryAfter > 0 {
+			if until := now.Add(retryAfter); until.After(g.backoffUntil) {
+				g.backoffUntil = until
+			}
+		}
+		g.notifyLocked()
+		return max(0, g.backoffUntil.Sub(now))
+	}
+
+	if isUpgradeTimeoutErr(err) && g.failures == 0 && !g.lastSuccessAt.IsZero() && now.Sub(g.lastSuccessAt) < minRTTWindow {
+		g.upgradeTimeouts++
+		if g.upgradeTimeouts == 1 {
+			g.cwnd = max(min(g.initCwnd, 2.0), g.cwnd*0.5)
+			g.ssthresh = g.cwnd
+			g.currentRate = max(g.initRate*0.5, g.currentRate*0.75)
+			g.lastFailAt = now
+			pause := g.srtt
+			if pause < 250*time.Millisecond {
+				pause = 250 * time.Millisecond
+			}
+			until := now.Add(pause)
+			if until.After(g.backoffUntil) {
+				g.backoffUntil = until
+			}
+			g.notifyLocked()
+			return max(0, g.backoffUntil.Sub(now))
+		}
+	}
+
+	if g.cwnd > 1.0 {
+		g.ssthresh = max(1.0, g.cwnd*0.5)
+	}
+	g.cwnd = 1.0
+	g.currentRate = max(0.5, g.currentRate*0.5)
+	g.maxRate = max(1.0, min(g.maxRate, g.currentRate*2.0))
+	g.failures++
+	if g.failures > 6 {
+		g.failures = 6
+	}
+	g.lastFailAt = now
 
 	base := max(g.srtt, time.Second)
 	maxWait := 30 * time.Second
@@ -370,7 +445,7 @@ func (g *dialGovernor) onFailure(now time.Time, err error) time.Duration {
 		g.backoffUntil = until
 	}
 	g.notifyLocked()
-	return g.backoffUntil.Sub(now)
+	return max(0, g.backoffUntil.Sub(now))
 }
 
 func (g *dialGovernor) retryWait(base time.Duration, now time.Time) time.Duration {

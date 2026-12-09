@@ -27,6 +27,30 @@ type DialHTTPError struct {
 func (e *DialHTTPError) Error() string { return e.Err.Error() }
 func (e *DialHTTPError) Unwrap() error { return e.Err }
 
+// DialUpgradeTimeoutError marks a timeout that occurred after TCP (and TLS
+// for wss/wssmux) already connected, while waiting for the HTTP 101 upgrade
+// response. It preserves the underlying error message and unwraps to it.
+type DialUpgradeTimeoutError struct {
+	RemoteIP string
+	Err      error
+}
+
+func (e *DialUpgradeTimeoutError) Error() string { return e.Err.Error() }
+func (e *DialUpgradeTimeoutError) Unwrap() error { return e.Err }
+
+func isDialTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func isTrackableEdgeIP(ip string) bool {
+	parsed := net.ParseIP(ip)
+	return parsed != nil && !parsed.IsLoopback()
+}
+
 func parseRetryAfter(val string) time.Duration {
 	val = strings.TrimSpace(val)
 	if val == "" {
@@ -196,6 +220,9 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 		upgradeTimeout = 15 * time.Second
 	}
 
+	var dialedIP string
+	var netConnected bool
+
 	switch mode {
 	case config.WS, config.WSMUX:
 		wsURL = fmt.Sprintf("ws://%s%s", addr, path)
@@ -207,6 +234,12 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 				conn, err := TcpDialer(ctx, edgeIP, "", timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, mss)
 				if err != nil {
 					return nil, err
+				}
+				netConnected = true
+				if ra := conn.RemoteAddr(); ra != nil {
+					if h, _, splitErr := net.SplitHostPort(ra.String()); splitErr == nil {
+						dialedIP = h
+					}
 				}
 				return &orderedUpgradeConn{Conn: conn}, nil
 			},
@@ -232,6 +265,12 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 				conn, err := UtlsDialTLS(ctx, edgeIP, sniHost, !tlsVerify, []string{"http/1.1"}, timeout, keepalive, nodelay, SO_RCVBUF, SO_SNDBUF, mss)
 				if err != nil {
 					return nil, err
+				}
+				netConnected = true
+				if ra := conn.RemoteAddr(); ra != nil {
+					if h, _, splitErr := net.SplitHostPort(ra.String()); splitErr == nil {
+						dialedIP = h
+					}
 				}
 				return &orderedUpgradeConn{Conn: conn}, nil
 			},
@@ -268,6 +307,24 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 				err = &DialHTTPError{StatusCode: int(se), RetryAfter: retryAfter, Err: err}
 			}
 		}
+		if ctx.Err() == nil && isTrackableEdgeIP(dialedIP) {
+			var httpErr *DialHTTPError
+			if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusTooManyRequests ||
+				httpErr.StatusCode == http.StatusBadGateway ||
+				httpErr.StatusCode == http.StatusServiceUnavailable ||
+				httpErr.StatusCode == http.StatusGatewayTimeout) {
+				cd := max(httpErr.RetryAfter, upgradeTimeout*2)
+				if httpErr.StatusCode == http.StatusTooManyRequests {
+					cd = max(cd, upgradeTimeout*4)
+				}
+				defaultIPHealth.recordFailure(dialedIP, cd, time.Now())
+			} else if netConnected && isDialTimeoutErr(err) {
+				defaultIPHealth.recordFailure(dialedIP, upgradeTimeout*2, time.Now())
+			}
+		}
+		if netConnected && ctx.Err() == nil && isDialTimeoutErr(err) {
+			err = &DialUpgradeTimeoutError{RemoteIP: dialedIP, Err: err}
+		}
 		return nil, fmt.Errorf("websocket dial failed: %w", err)
 	}
 	if muxFraming && hs.Protocol != muxProto {
@@ -276,6 +333,9 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 		// be raw smux, so proceeding would corrupt the stream: fail loudly.
 		conn.Close()
 		return nil, fmt.Errorf("websocket dial failed: %w", ErrMuxFramingNotNegotiated)
+	}
+	if isTrackableEdgeIP(dialedIP) {
+		defaultIPHealth.recordSuccess(dialedIP)
 	}
 	return NewWebSocketConn(conn, ws.StateClientSide, br), nil
 }

@@ -282,7 +282,7 @@ func (c *WsTransport) channelDialer() {
 			if err != nil {
 				var wait time.Duration
 				if ctx.Err() == nil {
-					wait = c.gov.onFailure(time.Now(), err)
+					wait = c.gov.onDialFailure(dialStart, time.Now(), err)
 				} else {
 					c.gov.cancelProbe(isProbe)
 				}
@@ -604,8 +604,9 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 		// retry=1: the dialer's own retry loop would spend most of the window
 		// backing off against one endpoint, and each failure is worth logging.
 		ep := c.nextEndpoint()
+		dialTimeout := max(c.gov.dialTimeout(c.config.DialTimeOut), c.config.DialTimeOut/2)
 		dialStart := time.Now()
-		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
+		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", dialTimeout, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
 		rel()
 		if err == nil {
 			c.gov.onSuccess(time.Now(), time.Since(dialStart))
@@ -630,7 +631,7 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 
 		var wait time.Duration
 		if ctx.Err() == nil {
-			wait = c.gov.onFailure(time.Now(), err)
+			wait = c.gov.onDialFailure(dialStart, time.Now(), err)
 		} else {
 			c.gov.cancelProbe(isProbe)
 		}
@@ -790,13 +791,14 @@ func (c *WsTransport) tunnelDialer() {
 	}
 
 	// Dial to the tunnel server (retry=1 so dialGovernor controls retry pacing).
+	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
-	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
+	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	releaseGov()
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)
 		if ctx.Err() == nil {
-			wait := c.gov.onFailure(time.Now(), err)
+			wait := c.gov.onDialFailure(dialStart, time.Now(), err)
 			c.logger.Errorf("tunnel server dialer: %v (backing off %s)", err, wait.Round(100*time.Millisecond))
 			c.owe() // retried by the refill once backoff expires
 		} else {

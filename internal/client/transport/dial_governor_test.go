@@ -231,3 +231,115 @@ func TestDialGovernor502TriggersSharedBackoff(t *testing.T) {
 		t.Fatalf("502 wait = %v, want > 0", wait)
 	}
 }
+
+func TestDialGovernorPreBackoffInFlightFailuresDoNotEscalate(t *testing.T) {
+	g := newDialGovernor(true, 16, 1, 0)
+	t0 := time.Now()
+	g.onSuccess(t0, 450*time.Millisecond)
+
+	errTimeout := errors.New("websocket dial failed: context deadline exceeded")
+	// 3 concurrent dials all started before t0+4s (when the first failure happens).
+	w1 := g.onDialFailure(t0.Add(100*time.Millisecond), t0.Add(4*time.Second), errTimeout)
+	if w1 <= 0 {
+		t.Fatalf("expected positive backoff on first failure, got %v", w1)
+	}
+	g.mu.Lock()
+	rate1, maxRate1, backoff1 := g.currentRate, g.maxRate, g.backoffUntil
+	g.mu.Unlock()
+
+	// Stale pre-backoff in-flight failures arrive >1s later at t0+5.5s and t0+7s.
+	g.onDialFailure(t0.Add(500*time.Millisecond), t0.Add(5500*time.Millisecond), errTimeout)
+	g.onDialFailure(t0.Add(1500*time.Millisecond), t0.Add(7*time.Second), errTimeout)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failures != 1 {
+		t.Fatalf("failures = %d, want 1 (pre-backoff in-flight failures must not escalate)", g.failures)
+	}
+	if g.currentRate != rate1 || g.maxRate != maxRate1 || !g.backoffUntil.Equal(backoff1) {
+		t.Fatalf("stale pre-backoff failures degraded governor: got (rate=%v, max=%v, backoff=%v), want (%v, %v, %v)",
+			g.currentRate, g.maxRate, g.backoffUntil, rate1, maxRate1, backoff1)
+	}
+}
+
+func TestDialGovernorIsolatedUpgradeTimeoutStaysHealthyAndEscalatesOnStreak(t *testing.T) {
+	g := newDialGovernor(true, 16, 1, 0)
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		g.onSuccess(now.Add(time.Duration(i)*100*time.Millisecond), 450*time.Millisecond)
+	}
+	g.mu.Lock()
+	prevMaxRate := g.maxRate
+	g.mu.Unlock()
+
+	upgradeErr := &network.DialUpgradeTimeoutError{
+		RemoteIP: "185.143.234.65",
+		Err:      context.DeadlineExceeded,
+	}
+
+	// First isolated post-TLS upgrade timeout: stays out of single-probe blackout.
+	w1 := g.onDialFailure(now.Add(500*time.Millisecond), now.Add(2*time.Second), upgradeErr)
+	if w1 > 600*time.Millisecond || w1 < 250*time.Millisecond {
+		t.Fatalf("isolated upgrade timeout wait = %v, want ~450ms", w1)
+	}
+	if g.failing() {
+		t.Fatal("isolated upgrade timeout should not enter failing() single-probe blackout")
+	}
+	g.mu.Lock()
+	if g.failures != 0 || g.cwnd < 2.0 || g.maxRate != prevMaxRate {
+		t.Fatalf("isolated upgrade timeout overly punished: failures=%d cwnd=%v maxRate=%v (prev=%v)",
+			g.failures, g.cwnd, g.maxRate, prevMaxRate)
+	}
+	g.mu.Unlock()
+
+	// A success resets upgradeTimeouts so another isolated timeout later is also gentle.
+	g.onSuccess(now.Add(3*time.Second), 450*time.Millisecond)
+	g.onDialFailure(now.Add(3500*time.Millisecond), now.Add(5*time.Second), upgradeErr)
+	if g.failing() {
+		t.Fatal("upgrade timeout after success should again be treated as isolated")
+	}
+
+	// A second consecutive post-backoff upgrade timeout without intervening success escalates!
+	w2 := g.onDialFailure(now.Add(5500*time.Millisecond), now.Add(7*time.Second), upgradeErr)
+	if w2 < 1500*time.Millisecond {
+		t.Fatalf("consecutive upgrade timeouts wait = %v, want systemic backoff >= 1.5s", w2)
+	}
+	if !g.failing() {
+		t.Fatal("consecutive upgrade timeouts must escalate to failing()=true")
+	}
+	g.mu.Lock()
+	if g.failures != 1 || g.cwnd != 1.0 {
+		t.Fatalf("after streak escalation: failures=%d cwnd=%v, want 1 and 1.0", g.failures, g.cwnd)
+	}
+	g.mu.Unlock()
+}
+
+func TestDialGovernorAdaptiveDialTimeout(t *testing.T) {
+	g := newDialGovernor(true, 16, 1, 0)
+	configured := 15 * time.Second
+
+	// Cold start (srtt == 0): full configured timeout.
+	if got := g.dialTimeout(configured); got != configured {
+		t.Fatalf("cold start dialTimeout = %v, want %v", got, configured)
+	}
+
+	now := time.Now()
+	// minDialRTT=450ms, srtt=450ms -> max(3.6s, 4.5s) = 4.5s (> floor 3.75s)
+	g.onSuccess(now, 450*time.Millisecond)
+	if got := g.dialTimeout(configured); got != 4500*time.Millisecond {
+		t.Fatalf("healthy 450ms dialTimeout = %v, want 4.5s", got)
+	}
+
+	// Streak=1 doubles toward configured: 4.5s << 1 = 9s
+	upgradeErr := &network.DialUpgradeTimeoutError{RemoteIP: "185.143.234.65", Err: context.DeadlineExceeded}
+	g.onDialFailure(now.Add(100*time.Millisecond), now.Add(2*time.Second), upgradeErr)
+	if got := g.dialTimeout(configured); got != 9*time.Second {
+		t.Fatalf("streak=1 dialTimeout = %v, want 9s", got)
+	}
+
+	// Streak>=2 caps at configured 15s
+	g.onDialFailure(now.Add(2500*time.Millisecond), now.Add(4*time.Second), upgradeErr)
+	if got := g.dialTimeout(configured); got != configured {
+		t.Fatalf("streak>=2 dialTimeout = %v, want %v", got, configured)
+	}
+}

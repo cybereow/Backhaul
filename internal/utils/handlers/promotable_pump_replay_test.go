@@ -527,3 +527,45 @@ func TestReplayRingGrowthDoesNotPrematurelyOffload(t *testing.T) {
 		t.Fatal("flow offloaded prematurely while replay ring was still able to grow")
 	}
 }
+
+func TestAsymmetricOffloadAcceptsPeerRawSwitchWithoutSelfOffloading(t *testing.T) {
+	ctx, _ := testCtx(t)
+	a0, b0 := tunnelPair(t, true)
+	ua, appA := tcpConnPair(t)
+	ub, appB := tcpConnPair(t)
+
+	// Server-side (pA) does not self-initiate offload (local proxy upload pacing),
+	// while peer (pB) has offload enabled.
+	pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+	pB := NewPromotablePump(ctx, false, appB, b0, testLogger(), testUsage(t), 0, false)
+	if err := pA.EnableReplay(256 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := pB.EnableReplay(256 << 10); err != nil {
+		t.Fatal(err)
+	}
+	pB.EnableRawSpliceOffload()
+	pA.Start()
+	pB.Start()
+
+	// Upload from ua -> ub: > 1 MiB should NOT cause pA to self-offload.
+	upBulk := genPayload(1536 << 10)
+	go ua.Write(upBulk)
+	if got := readExact(t, ub, len(upBulk)); !bytes.Equal(got, upBulk) {
+		t.Fatal("upload payload differs")
+	}
+	if pA.RawOffloaded() {
+		t.Fatal("pA self-offloaded without EnableRawSpliceOffload")
+	}
+
+	// Peer (pB) sends > 1 MiB in reverse direction: pB initiates hcRawSwitch,
+	// and pA's download pump accepts it cleanly.
+	dlBulk := genPayload(1536 << 10)
+	go ub.Write(dlBulk)
+	if got := readExact(t, ua, len(dlBulk)); !bytes.Equal(got, dlBulk) {
+		t.Fatal("download payload differs")
+	}
+	if !pA.RawOffloaded() || !pB.RawOffloaded() {
+		t.Fatalf("expected peer hcRawSwitch to offload pA=%v pB=%v", pA.RawOffloaded(), pB.RawOffloaded())
+	}
+}

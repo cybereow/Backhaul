@@ -13,6 +13,7 @@ import (
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/handlers"
 	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/musix/backhaul/internal/utils/proclimits"
 )
 
 func formatRawFlowID(id uint64) string {
@@ -65,6 +66,22 @@ func (f *rawResumableFlow) currentEpoch() uint64 {
 	return f.epoch
 }
 
+const localProxyMaxRTT = 10 * time.Millisecond
+
+func isLocalProxyHop(c net.Conn) bool {
+	p, ok := network.TCPPathInfo(c)
+	return ok && p.RTT > 0 && p.RTT <= localProxyMaxRTT
+}
+
+func localProxyReplayGrower(grant *handlers.ReplayGrant, maxWindow int) func(int) int {
+	return func(cur int) int {
+		if cur*2 > maxWindow {
+			return cur
+		}
+		return grant.Grow(cur)
+	}
+}
+
 func (s *WsTransport) runRawResumableFlow(
 	g *wsGeneration,
 	ctx context.Context,
@@ -93,7 +110,13 @@ func (s *WsTransport) runRawResumableFlow(
 		return
 	}
 	if grant != nil {
-		sw.SetReplayGrower(grant.Grow)
+		localProxy := isLocalProxyHop(raw)
+		if localProxy {
+			maxWindow := max(2*handlers.ReplayFlowStart, proclimits.SocketBufferCap()/2)
+			sw.SetReplayGrower(localProxyReplayGrower(grant, maxWindow))
+		} else {
+			sw.SetReplayGrower(grant.Grow)
+		}
 		sw.SetReplayShrinker(grant.Shrink)
 		sw.OnReplayEnd(grant.Release)
 		if err := sw.EnableReplay(grant.Limit()); err != nil {
@@ -103,7 +126,14 @@ func (s *WsTransport) runRawResumableFlow(
 		}
 		sw.SetResumeWindow(s.config.ResumeWindow)
 		if allowOffload {
-			sw.EnableRawSpliceOffload()
+			// On a low-RTT local proxy hop (e.g. Nginx Ingress in front of a
+			// container), keep hcAck end-to-end upload pacing active instead of
+			// self-initiating hcRawSwitch so Ingress cannot buffer tens of MB
+			// ahead of the WAN tunnel leg. Download still accepts hcRawSwitch
+			// initiated by the peer.
+			if !localProxy {
+				sw.EnableRawSpliceOffload()
+			}
 			sw.OnRawOffload(func() {
 				if bulkCounted.CompareAndSwap(false, true) {
 					s.bulkFlows.Add(1)

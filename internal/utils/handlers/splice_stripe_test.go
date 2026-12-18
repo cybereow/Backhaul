@@ -3,9 +3,14 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"math/big"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -331,4 +336,141 @@ func TestSpliceStripeAutoDegradationRotation(t *testing.T) {
 	if requested.Load() < 1 {
 		t.Fatalf("expected monitor to request a replacement leg for aged leg 1")
 	}
+}
+
+func testSelfSignedTLSConfig(t *testing.T) *tls.Config {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}},
+		InsecureSkipVerify: true,
+		ServerName:         "localhost",
+	}
+}
+
+func stripeTLSPair(t *testing.T, tlsCfg *tls.Config) (net.Conn, net.Conn) {
+	t.Helper()
+	a, b := stripeTCPPair(t)
+	srv := tls.Server(a, tlsCfg)
+	cli := tls.Client(b, tlsCfg)
+	errCh := make(chan error, 2)
+	go func() { errCh <- srv.Handshake() }()
+	go func() { errCh <- cli.Handshake() }()
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("tls handshake: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		cli.Close()
+	})
+	return srv, cli
+}
+
+func TestUnwrapTCPConnDoesNotBypassTLS(t *testing.T) {
+	tlsCfg := testSelfSignedTLSConfig(t)
+	srvTLS, cliTLS := stripeTLSPair(t, tlsCfg)
+
+	if got := unwrapTCPConn(srvTLS); got != nil {
+		t.Fatalf("unwrapTCPConn unwrapped through *tls.Conn: %v", got)
+	}
+	if got := unwrapWriteTCPConn(srvTLS); got != nil {
+		t.Fatalf("unwrapWriteTCPConn unwrapped through *tls.Conn: %v", got)
+	}
+
+	dr := NewDetachedRawConn(cliTLS, nil, nil)
+	if got := unwrapTCPConn(dr); got != nil {
+		t.Fatalf("unwrapTCPConn unwrapped DetachedRawConn->*tls.Conn: %v", got)
+	}
+	if got := unwrapWriteTCPConn(dr); got != nil {
+		t.Fatalf("unwrapWriteTCPConn unwrapped DetachedRawConn->*tls.Conn: %v", got)
+	}
+}
+
+func TestSpliceStripeOverTLS(t *testing.T) {
+	tlsCfg := testSelfSignedTLSConfig(t)
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	const numLegs = 3
+	legsA := make([]SpliceStripeLegSpec, numLegs)
+	legsB := make([]SpliceStripeLegSpec, numLegs)
+	now := time.Now()
+	for i := 0; i < numLegs; i++ {
+		a, b := stripeTLSPair(t, tlsCfg)
+		legsA[i] = SpliceStripeLegSpec{Conn: NewDetachedRawConn(a, nil, nil), Born: now, Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: NewDetachedRawConn(b, nil, nil), Born: now, Dir: network.DirAny}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 256 << 10}, legsA)
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 256 << 10}, legsB)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	const size = 4 << 20
+	payloadUp := make([]byte, size)
+	payloadDown := make([]byte, size)
+	_, _ = rand.Read(payloadUp)
+	_, _ = rand.Read(payloadDown)
+	sumUp := sha256.Sum256(payloadUp)
+	sumDown := sha256.Sum256(payloadDown)
+
+	errCh := make(chan error, 4)
+	go func() {
+		_, err := appASide.Write(payloadUp)
+		_ = appASide.CloseWrite()
+		errCh <- err
+	}()
+	go func() {
+		_, err := appBSide.Write(payloadDown)
+		_ = appBSide.CloseWrite()
+		errCh <- err
+	}()
+
+	recvUp := make([]byte, size)
+	recvDown := make([]byte, size)
+	go func() {
+		_, err := io.ReadFull(appBSide, recvUp)
+		errCh <- err
+	}()
+	go func() {
+		_, err := io.ReadFull(appASide, recvDown)
+		errCh <- err
+	}()
+
+	for i := 0; i < 4; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("tls stripe transfer err: %v", err)
+		}
+	}
+	if sha256.Sum256(recvUp) != sumUp {
+		t.Fatalf("tls stripe upload sha256 mismatch")
+	}
+	if sha256.Sum256(recvDown) != sumDown {
+		t.Fatalf("tls stripe download sha256 mismatch")
+	}
+	wg.Wait()
 }

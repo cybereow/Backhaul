@@ -723,30 +723,19 @@ func writeFullRaw(c net.Conn, b []byte) error {
 }
 
 // unwrapWriteTCPConn returns the underlying *net.TCPConn for writes (safe even
-// when a DetachedRawConn still has unread read-ahead bytes in its read buffer).
+// when a DetachedRawConn or pendingPrefixConn still has unread read-ahead
+// bytes in its read buffer). It deliberately never unwraps TLS connections.
 func unwrapWriteTCPConn(c net.Conn) *net.TCPConn {
 	for i := 0; i < 8 && c != nil; i++ {
 		if tc, ok := c.(*net.TCPConn); ok {
 			return tc
 		}
 		if dr, ok := c.(*DetachedRawConn); ok {
-			c = dr.NetConn()
+			c = dr.Conn
 			continue
 		}
-		if nc, ok := c.(interface{ NetConn() net.Conn }); ok {
-			next := nc.NetConn()
-			if next == c {
-				return nil
-			}
-			c = next
-			continue
-		}
-		if uc, ok := c.(interface{ UnderlyingConn() net.Conn }); ok {
-			next := uc.UnderlyingConn()
-			if next == c {
-				return nil
-			}
-			c = next
+		if pp, ok := c.(*pendingPrefixConn); ok {
+			c = pp.Conn
 			continue
 		}
 		return nil

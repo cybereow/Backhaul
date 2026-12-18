@@ -212,27 +212,18 @@ func unwrapTCPConn(c net.Conn) *net.TCPConn {
 		if tc, ok := c.(*net.TCPConn); ok {
 			return tc
 		}
-		if pl, ok := c.(interface{ HasPendingLeft() bool }); ok && pl.HasPendingLeft() {
-			return nil
-		}
 		if dr, ok := c.(*DetachedRawConn); ok {
-			c = dr.NetConn()
-			continue
-		}
-		if nc, ok := c.(interface{ NetConn() net.Conn }); ok {
-			next := nc.NetConn()
-			if next == c {
+			if dr.HasPendingLeft() {
 				return nil
 			}
-			c = next
+			c = dr.Conn
 			continue
 		}
-		if uc, ok := c.(interface{ UnderlyingConn() net.Conn }); ok {
-			next := uc.UnderlyingConn()
-			if next == c {
+		if pp, ok := c.(*pendingPrefixConn); ok {
+			if pp.HasPendingLeft() {
 				return nil
 			}
-			c = next
+			c = pp.Conn
 			continue
 		}
 		return nil

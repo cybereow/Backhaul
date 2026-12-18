@@ -110,6 +110,8 @@ type WsConfig struct {
 	ResumeWindow  time.Duration // how long a resumable raw flow waits for a fresh tunnel after an unannounced drop (0 = default 30s, <0 = off)
 	Raw           bool          // use raw flows (see handlers.RawFlowPrefix) while the path is verified to carry them; framed otherwise
 	RawReplay     string        // "auto" (default), "always", or "off"
+	RawStripe     int           // 0/1 = disabled; >= 2 = zero-copy splice(2) chunked striping across up to RawStripe legs
+	RawSplitDir   bool          // decouple upload & download onto separate half-duplex raw legs
 	RawProbeTTL   time.Duration // how long a successful probe is trusted (0 = default)
 	Speedtest     bool          // expose token-gated <path>/speedtest endpoint for raw ws/wss
 	SO_RCVBUF     int

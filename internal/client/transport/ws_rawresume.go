@@ -70,6 +70,16 @@ func (c *WsTransport) localDialerRawResumable(g *wsGeneration, tunnelCon *networ
 	forget := func() {
 		c.rawSwapMu.Lock()
 		delete(c.rawSwappers, flowID)
+		delete(c.rawActiveStripes, flowID)
+		if grp, ok := c.rawStripeGroups[flowID]; ok {
+			delete(c.rawStripeGroups, flowID)
+			if grp.timer != nil {
+				grp.timer.Stop()
+			}
+			for _, item := range grp.legs {
+				item.leg.Close()
+			}
+		}
 		if replay {
 			c.rawGone.finished(flowID, time.Now())
 		}
@@ -117,7 +127,9 @@ func (c *WsTransport) localDialerRawResumable(g *wsGeneration, tunnelCon *networ
 		if w := c.config.ResumeWindow; w != 0 {
 			swapper.SetResumeWindow(w)
 		}
-		swapper.EnableRawSpliceOffload()
+		if c.config.RawStripe < 2 && !c.config.RawSplitDir {
+			swapper.EnableRawSpliceOffload()
+		}
 	}
 
 	c.rawSwapMu.Lock()
@@ -163,6 +175,32 @@ func (c *WsTransport) handleRawAttach(g *wsGeneration, tunnelConn *network.WebSo
 			}
 		}
 		c.handleRawResumeAttach(ctx, leg, flowID, swapper, pending, reject)
+		return
+	}
+
+	if mode == utils.AttachSpliceStripe {
+		c.handleRawSpliceStripeAttach(ctx, leg, flowID, flags, swapper, pending, reject)
+		return
+	}
+	if mode == utils.AttachSpliceAddLeg {
+		c.handleRawSpliceAddLegAttach(leg, flowID, reject)
+		return
+	}
+	if mode == utils.AttachSplitDir {
+		c.handleRawSplitDirAttach(ctx, leg, flowID, flags, swapper, pending, reject)
+		return
+	}
+
+	if mode == utils.AttachSpliceStripe {
+		c.handleRawSpliceStripeAttach(ctx, leg, flowID, flags, swapper, pending, reject)
+		return
+	}
+	if mode == utils.AttachSpliceAddLeg {
+		c.handleRawSpliceAddLegAttach(leg, flowID, reject)
+		return
+	}
+	if mode == utils.AttachSplitDir {
+		c.handleRawSplitDirAttach(ctx, leg, flowID, flags, swapper, pending, reject)
 		return
 	}
 
@@ -247,4 +285,288 @@ func (c *WsTransport) handleRawResumeAttach(ctx context.Context, leg *handlers.D
 		return
 	}
 	c.logger.Debugf("raw flow %016x resumed on a new connection", flowID)
+}
+
+type rawStripeLegItem struct {
+	leg     *handlers.DetachedRawConn
+	primary bool
+	flag    byte
+}
+
+type rawStripeGroup struct {
+	mode   byte
+	expect int
+	legs   []rawStripeLegItem
+	timer  *time.Timer
+}
+
+func (c *WsTransport) handleRawSpliceStripeAttach(ctx context.Context, leg *handlers.DetachedRawConn, flowID uint64, flags byte, swapper *handlers.PumpSwapper, pending bool, reject func(byte, string)) {
+	nLegs := int(flags & 0x0F)
+	switch {
+	case c.config.RawStripe < 2 || nLegs < 2:
+		reject(utils.AttachRejectUnsupported, "raw splice stripe disabled")
+		return
+	case pending:
+		reject(utils.AttachRejectBusy, "flow still being set up; try again")
+		return
+	case swapper == nil:
+		reject(utils.AttachRejectUnknownFlow, "unknown or finished flow")
+		return
+	case !swapper.Swappable():
+		reject(utils.AttachRejectBusy, "flow busy or finished")
+		return
+	}
+
+	isPrimary := flags&utils.AttachFlagPrimary != 0
+
+	c.rawSwapMu.Lock()
+	if c.rawStripeGroups == nil {
+		c.rawStripeGroups = make(map[uint64]*rawStripeGroup)
+	}
+	grp := c.rawStripeGroups[flowID]
+	if grp == nil {
+		grp = &rawStripeGroup{mode: utils.AttachSpliceStripe, expect: nLegs}
+		grp.timer = time.AfterFunc(handlers.LegAssemblyTimeout, func() {
+			c.rawSwapMu.Lock()
+			cur := c.rawStripeGroups[flowID]
+			if cur == grp {
+				delete(c.rawStripeGroups, flowID)
+			} else {
+				cur = nil
+			}
+			c.rawSwapMu.Unlock()
+			if cur != nil {
+				for _, item := range cur.legs {
+					_ = item.leg.SetWriteDeadline(time.Now().Add(time.Second))
+					_ = utils.WriteAttachVerdict(item.leg, false, utils.AttachRejectBusy)
+					item.leg.Close()
+				}
+			}
+		})
+		c.rawStripeGroups[flowID] = grp
+	} else if grp.mode != utils.AttachSpliceStripe || grp.expect != nLegs {
+		c.rawSwapMu.Unlock()
+		reject(utils.AttachRejectBusy, "conflicting stripe group")
+		return
+	}
+	grp.legs = append(grp.legs, rawStripeLegItem{leg: leg, primary: isPrimary, flag: flags})
+	ready := len(grp.legs) == grp.expect
+	var items []rawStripeLegItem
+	if ready {
+		delete(c.rawStripeGroups, flowID)
+		if grp.timer != nil {
+			grp.timer.Stop()
+		}
+		items = grp.legs
+	}
+	c.rawSwapMu.Unlock()
+
+	if !ready {
+		return
+	}
+
+	// Place the primary leg (used for Promote count exchange) at index 0.
+	ordered := make([]net.Conn, 0, len(items))
+	for _, it := range items {
+		if it.primary {
+			ordered = append([]net.Conn{it.leg}, ordered...)
+		} else {
+			ordered = append(ordered, it.leg)
+		}
+	}
+
+	rejectAll := func(reason byte) {
+		for _, l := range ordered {
+			_ = l.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_ = utils.WriteAttachVerdict(l, false, reason)
+			l.Close()
+		}
+	}
+
+	fctx, cancel := context.WithTimeout(ctx, handlers.PromoteHandshakeTimeout/2)
+	own, err := swapper.FreezeUp(fctx)
+	cancel()
+	if err != nil {
+		rejectAll(utils.AttachRejectBusy)
+		return
+	}
+
+	for _, l := range ordered {
+		_ = l.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if err := utils.WriteAttachVerdict(l, true, 0); err != nil {
+			rejectAll(utils.AttachRejectBusy)
+			if !swapper.Thaw() {
+				swapper.Abort()
+			}
+			return
+		}
+		_ = l.SetWriteDeadline(time.Time{})
+	}
+
+	now := time.Now()
+	specs := make([]handlers.SpliceStripeLegSpec, len(ordered))
+	for i, l := range ordered {
+		specs[i] = handlers.SpliceStripeLegSpec{Conn: l, Born: now, Dir: network.DirAny}
+	}
+
+	var pump *handlers.SpliceStripePump
+	err = swapper.PromoteFrozen(ctx, own, ordered, func() (net.Conn, error) {
+		pump = handlers.NewSpliceStripePump(handlers.SpliceStripeConfig{
+			Usage:   c.usageMonitor,
+			Sniffer: c.config.Sniffer,
+			Logger:  c.logger,
+		}, specs)
+		return handlers.AsDirectPumpConn(pump), nil
+	})
+	if err != nil {
+		c.logger.Warnf("promoting raw flow %016x to splice stripe failed: %v", flowID, err)
+		return
+	}
+
+	c.rawSwapMu.Lock()
+	if c.rawActiveStripes == nil {
+		c.rawActiveStripes = make(map[uint64]*handlers.SpliceStripePump)
+	}
+	c.rawActiveStripes[flowID] = pump
+	c.rawSwapMu.Unlock()
+	c.logger.Debugf("raw flow %016x promoted to %d-leg zero-copy splice stripe", flowID, len(ordered))
+}
+
+func (c *WsTransport) handleRawSpliceAddLegAttach(leg *handlers.DetachedRawConn, flowID uint64, reject func(byte, string)) {
+	c.rawSwapMu.Lock()
+	pump := c.rawActiveStripes[flowID]
+	c.rawSwapMu.Unlock()
+	if pump == nil {
+		reject(utils.AttachRejectUnknownFlow, "no active splice stripe for flow")
+		return
+	}
+	_ = leg.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if err := utils.WriteAttachVerdict(leg, true, 0); err != nil {
+		leg.Close()
+		return
+	}
+	_ = leg.SetWriteDeadline(time.Time{})
+	if err := pump.AddLeg(leg, time.Now(), network.DirAny); err != nil {
+		leg.Close()
+		return
+	}
+	c.logger.Debugf("hot-added leg to raw splice stripe flow %016x", flowID)
+}
+
+func (c *WsTransport) handleRawSplitDirAttach(ctx context.Context, leg *handlers.DetachedRawConn, flowID uint64, flags byte, swapper *handlers.PumpSwapper, pending bool, reject func(byte, string)) {
+	switch {
+	case !c.config.RawSplitDir || (flags != 0 && flags != 1):
+		reject(utils.AttachRejectUnsupported, "raw split dir disabled or invalid flag")
+		return
+	case pending:
+		reject(utils.AttachRejectBusy, "flow still being set up; try again")
+		return
+	case swapper == nil:
+		reject(utils.AttachRejectUnknownFlow, "unknown or finished flow")
+		return
+	case !swapper.Swappable():
+		reject(utils.AttachRejectBusy, "flow busy or finished")
+		return
+	}
+
+	c.rawSwapMu.Lock()
+	if c.rawStripeGroups == nil {
+		c.rawStripeGroups = make(map[uint64]*rawStripeGroup)
+	}
+	grp := c.rawStripeGroups[flowID]
+	if grp == nil {
+		grp = &rawStripeGroup{mode: utils.AttachSplitDir, expect: 2}
+		grp.timer = time.AfterFunc(handlers.LegAssemblyTimeout, func() {
+			c.rawSwapMu.Lock()
+			cur := c.rawStripeGroups[flowID]
+			if cur == grp {
+				delete(c.rawStripeGroups, flowID)
+			} else {
+				cur = nil
+			}
+			c.rawSwapMu.Unlock()
+			if cur != nil {
+				for _, item := range cur.legs {
+					_ = item.leg.SetWriteDeadline(time.Now().Add(time.Second))
+					_ = utils.WriteAttachVerdict(item.leg, false, utils.AttachRejectBusy)
+					item.leg.Close()
+				}
+			}
+		})
+		c.rawStripeGroups[flowID] = grp
+	} else if grp.mode != utils.AttachSplitDir {
+		c.rawSwapMu.Unlock()
+		reject(utils.AttachRejectBusy, "conflicting split-dir group")
+		return
+	}
+	grp.legs = append(grp.legs, rawStripeLegItem{leg: leg, flag: flags})
+	ready := len(grp.legs) == 2
+	var items []rawStripeLegItem
+	if ready {
+		delete(c.rawStripeGroups, flowID)
+		if grp.timer != nil {
+			grp.timer.Stop()
+		}
+		items = grp.legs
+	}
+	c.rawSwapMu.Unlock()
+
+	if !ready {
+		return
+	}
+
+	// Server flag 0 (server's upLeg) is client's downLeg and sits at index 0
+	// for PromoteFrozen count exchange. Server flag 1 is client's upLeg.
+	var clientDownLeg, clientUpLeg net.Conn
+	for _, it := range items {
+		if it.flag == 0 {
+			clientDownLeg = it.leg
+		} else {
+			clientUpLeg = it.leg
+		}
+	}
+	if clientDownLeg == nil || clientUpLeg == nil {
+		for _, it := range items {
+			_ = it.leg.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_ = utils.WriteAttachVerdict(it.leg, false, utils.AttachRejectBusy)
+			it.leg.Close()
+		}
+		return
+	}
+	ordered := []net.Conn{clientDownLeg, clientUpLeg}
+
+	fctx, cancel := context.WithTimeout(ctx, handlers.PromoteHandshakeTimeout/2)
+	own, err := swapper.FreezeUp(fctx)
+	cancel()
+	if err != nil {
+		for _, l := range ordered {
+			_ = l.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_ = utils.WriteAttachVerdict(l, false, utils.AttachRejectBusy)
+			l.Close()
+		}
+		return
+	}
+
+	for _, l := range ordered {
+		_ = l.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if err := utils.WriteAttachVerdict(l, true, 0); err != nil {
+			for _, ll := range ordered {
+				ll.Close()
+			}
+			if !swapper.Thaw() {
+				swapper.Abort()
+			}
+			return
+		}
+		_ = l.SetWriteDeadline(time.Time{})
+	}
+
+	err = swapper.PromoteFrozen(ctx, own, ordered, func() (net.Conn, error) {
+		return handlers.AsDirectPumpConn(handlers.NewSplitDirPump(clientUpLeg, clientDownLeg, c.usageMonitor, 0, c.config.Sniffer)), nil
+	})
+	if err != nil {
+		c.logger.Warnf("promoting raw flow %016x to split-direction failed: %v", flowID, err)
+		return
+	}
+	c.logger.Debugf("raw flow %016x promoted to split-direction zero-copy legs", flowID)
 }

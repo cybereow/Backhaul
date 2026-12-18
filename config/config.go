@@ -56,6 +56,8 @@ type ServerConfig struct {
 	MuxHalfClose         bool          `toml:"mux_half_close"` // wsmux/wssmux (mux_version >= 2): plain flows carry a request-EOF-then-reply-safe (directional EOF) envelope. STRICT: upgrades from clients that do not offer the halfclose-v1 capability are rejected. Default false. Promotable flows (promote_bytes) keep legacy full-close semantics. Ignored by other transports.
 	Raw                  bool          `toml:"raw"`            // ws/wss server: after the flow-open message the tunnel connection carries plain bytes (or RAW3 enveloped raw bytes when cdn_max_age / resume_window is enabled), not WebSocket frames. Both server and client must set raw = true. Default false. Ignored by other transports.
 	RawReplay            string        `toml:"raw_replay"`     // ws/wss raw = true: "auto" (default: start on RAW3 with replay, offload bulk flows >= 512 KiB/128 ms in-place to zero-copy splice(2)), "always" (keep RAW3 replay on all flows), or "off" (pure RAW2 zero-copy splice(2) with planned rotation).
+	RawStripe            int           `toml:"raw_stripe"`     // ws/wss raw = true: 0/1 = disabled; >= 2 = zero-copy splice(2) chunked striping across up to raw_stripe raw legs on sustained bulk flows.
+	RawSplitDir          bool          `toml:"raw_split_dir"`  // ws/wss raw = true: decouple upload & download onto separate half-duplex raw legs and bias client edge IP selection per direction.
 	Path                 string        `toml:"path"`
 	Fallback             string        `toml:"fallback"`
 	TLSEngine            string        `toml:"tls_engine"`
@@ -117,6 +119,8 @@ type ClientConfig struct {
 	TLSVerify            bool          `toml:"tls_verify"`         // wss/wssmux: verify the server's TLS certificate. Enabled by default; set to false for self-signed setups.
 	TLSFragment          bool          `toml:"tls_fragment"`       // wss/wssmux: fragment the TLS ClientHello record across small TCP segments for DPI resistance. Default false.
 	Raw                  bool          `toml:"raw"`                // ws/wss client: probe for and carry opt-in raw (splice) flows when server also sets raw = true. Default false (no /rawprobe connections are made).
+	RawStripe            int           `toml:"raw_stripe"`         // ws/wss raw = true: 0/1 = disabled; >= 2 = allow zero-copy splice(2) chunked striping across raw legs.
+	RawSplitDir          bool          `toml:"raw_split_dir"`      // ws/wss raw = true: allow half-duplex split-direction raw legs and bias edge IP selection per direction.
 	AutoLimit            bool          `toml:"auto_limit"`         // Opt-in container resource clamping: auto-scales GOMAXPROCS/GOMEMLIMIT from cgroup limits, scales replay/grant budgets, and enables smux dynamic rate-based stream window granting. Default false.
 }
 

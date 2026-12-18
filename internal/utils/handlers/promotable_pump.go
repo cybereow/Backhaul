@@ -86,8 +86,9 @@ type PumpSwapper struct {
 	rawOffload       bool          // EnableRawSpliceOffload
 	rawOffloadMinWin int           // test override; 0 uses rawOffloadMinWindows
 	rawOffloaded     atomic.Bool   // true once either direction switched to unframed raw/splice
-	onRawOffload func()        // invoked once when either direction offloads to raw/splice
-	freezeWake   chan struct{} // FreezeUp nudges an upload pump parked on a full replay ring
+	onRawOffload     func()        // invoked once when either direction offloads to raw/splice
+	onBulkTrigger    atomic.Pointer[func() bool]
+	freezeWake       chan struct{} // FreezeUp nudges an upload pump parked on a full replay ring
 	upDst        net.Conn      // the tunnel the upload pump writes to (guarded by mu); acks go there too
 	proxyHeader  []byte        // the PROXY protocol header written before Start: payload that replay must retain
 
@@ -158,7 +159,7 @@ func (p *PumpSwapper) Swaps() uint64 {
 // switched records that one direction is on the new tunnel; the second one
 // completes the swap: the replaced tunnel is released (outside any lock) and the
 // swap state is reset for the next one.
-func (p *PumpSwapper) switched(up bool) {
+func (p *PumpSwapper) switched(up bool) (DirectPump, bool) {
 	p.mu.Lock()
 	if up {
 		p.upSwitched = true
@@ -167,7 +168,7 @@ func (p *PumpSwapper) switched(up bool) {
 	}
 	if !p.upSwitched || !p.dlSwitched {
 		p.mu.Unlock()
-		return
+		return nil, false
 	}
 	old := p.cur
 	p.cur, p.next = p.next, nil
@@ -176,8 +177,19 @@ func (p *PumpSwapper) switched(up bool) {
 	p.upAck = make(chan struct{})
 	p.installCh = make(chan struct{})
 	p.swaps++
+	dp, isDirect := p.cur.(DirectPump)
+	var onOffload func()
+	if isDirect {
+		onOffload = p.markRawOffloadedLocked()
+	}
 	p.mu.Unlock()
+	if onOffload != nil {
+		onOffload()
+	}
 	go p.release(old)
+	if isDirect {
+		return dp, true
+	}
 	if p.replaying() != nil {
 		// An ACK sent on the old tunnel after the peer stopped reading it never
 		// arrived, and with no more data nothing would trigger another: say again,
@@ -188,6 +200,7 @@ func (p *PumpSwapper) switched(up bool) {
 		p.replay.resetAcked()
 		p.kickAck()
 	}
+	return nil, false
 }
 
 // ReleaseLinger is how long a tunnel the flow was moved off is kept for the peer
@@ -388,6 +401,23 @@ func (p *PumpSwapper) EnableRawSpliceOffload() {
 // OnRawOffload registers a callback invoked once when either direction switches
 // to unframed raw/splice. Must be called before Start.
 func (p *PumpSwapper) OnRawOffload(fn func()) { p.onRawOffload = fn }
+
+// OnBulkTrigger registers a callback invoked when sustained bulk traffic is
+// detected. If fn returns true, single-leg rawOffload is deferred so the caller
+// can promote the flow onto a multi-leg or split-direction DirectPump.
+func (p *PumpSwapper) OnBulkTrigger(fn func() bool) {
+	if fn == nil {
+		p.onBulkTrigger.Store(nil)
+		return
+	}
+	p.onBulkTrigger.Store(&fn)
+}
+
+// ClearBulkTrigger removes any registered bulk trigger so subsequent bulk
+// windows fall back to single-leg rawOffload.
+func (p *PumpSwapper) ClearBulkTrigger() {
+	p.onBulkTrigger.Store(nil)
+}
 
 // RawOffloaded reports whether the flow has offloaded to unframed raw/splice.
 func (p *PumpSwapper) RawOffloaded() bool {
@@ -928,6 +958,14 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 							}
 							winBytes += n
 							sustainedBulk := consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes
+							if sustainedBulk && !p.rawOffloaded.Load() {
+								if fnPtr := p.onBulkTrigger.Load(); fnPtr != nil && *fnPtr != nil && (*fnPtr)() {
+									consecutiveBulkWindows = 0
+									winBytes = 0
+									winStart = now
+									continue
+								}
+							}
 							if p.rawOffloaded.Load() || ringSaturated || sustainedBulk {
 								if hc, ok := dst.(*halfCloseConn); ok {
 									p.mu.Lock()
@@ -1055,8 +1093,22 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 		}
 		dst = p.next // published by Install before installCh was closed
 		p.upDst = dst
+		if pend > 0 {
+			if _, isDirect := dst.(DirectPump); isDirect {
+				p.app = &pendingPrefixConn{Conn: p.app, prefix: append([]byte(nil), buf[:pend]...)}
+				pend = 0
+			}
+		}
 		p.mu.Unlock()
-		p.switched(true)
+		if dp, takeDirect := p.switched(true); takeDirect {
+			p.mu.Lock()
+			appConn := p.app
+			p.mu.Unlock()
+			dp.RunDirect(p.ctx, appConn)
+			return
+		} else if _, isDirect := dst.(DirectPump); isDirect {
+			return
+		}
 	}
 }
 
@@ -1218,7 +1270,15 @@ dl:
 		}
 		src = p.next
 		p.mu.Unlock()
-		p.switched(false)
+		if dp, takeDirect := p.switched(false); takeDirect {
+			p.mu.Lock()
+			appConn := p.app
+			p.mu.Unlock()
+			dp.RunDirect(p.ctx, appConn)
+			return
+		} else if _, isDirect := src.(DirectPump); isDirect {
+			return
+		}
 	}
 }
 

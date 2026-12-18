@@ -1,0 +1,755 @@
+package handlers
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"net"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/musix/backhaul/internal/web"
+	"github.com/sirupsen/logrus"
+)
+
+const (
+	stripeFlagData   byte = 0x01
+	stripeFlagEOF    byte = 0x02
+	stripeFlagRetire byte = 0x04
+	stripeFlagAbort  byte = 0x08
+
+	stripeHdrLen      = 13 // flags(1) + seq(8) + length(4)
+	stripeMaxChunkLen = 16 << 20
+)
+
+// SpliceStripeConfig configures a SpliceStripePump.
+type SpliceStripeConfig struct {
+	ChunkCap   int
+	MaxConnAge time.Duration
+	RequestLeg func(ctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error)
+	Usage      *web.Usage
+	RemotePort int
+	Sniffer    bool
+	Logger     *logrus.Logger
+}
+
+// SpliceStripeLegSpec describes one initial leg handed to NewSpliceStripePump.
+type SpliceStripeLegSpec struct {
+	Conn net.Conn
+	Born time.Time
+	Dir  network.DialDirection // DirAny = bidirectional, DirUpload = send-only, DirDownload = recv-only
+}
+
+type stripeJob struct {
+	seq     uint64
+	n       int
+	spliced bool
+	bufPtr  *[]byte
+	eof     bool
+	retire  bool
+}
+
+type stripeLeg struct {
+	id         uint64
+	conn       net.Conn
+	writeTCP   *net.TCPConn
+	dir        network.DialDirection
+	born       time.Time
+	pipe       *splicePipe
+	jobCh      chan stripeJob
+	retireReq   atomic.Bool
+	sendRetired atomic.Bool
+	recvRetired atomic.Bool
+	samples     atomic.Int64
+	backoffRun atomic.Int32
+
+	rateMu   sync.Mutex
+	ewmaRate float64
+}
+
+func (l *stripeLeg) recordRate(bytes int, d time.Duration) {
+	if bytes <= 0 || d <= 0 {
+		return
+	}
+	rate := float64(bytes) / d.Seconds()
+	l.rateMu.Lock()
+	if l.ewmaRate <= 0 {
+		l.ewmaRate = rate
+	} else {
+		l.ewmaRate = 0.3*rate + 0.7*l.ewmaRate
+	}
+	l.rateMu.Unlock()
+	l.samples.Add(1)
+}
+
+func (l *stripeLeg) rate() float64 {
+	l.rateMu.Lock()
+	r := l.ewmaRate
+	l.rateMu.Unlock()
+	return r
+}
+
+// SpliceStripePump multiplexes one logical byte stream across multiple raw
+// connections using work-stealing chunk scheduling, Linux kernel splice(2)
+// pipes (zero payload copy into Go user-space on TCP pairs), kernel-buffered
+// in-order reassembly, and dynamic anti-shaping leg rotation.
+type SpliceStripePump struct {
+	cfg      SpliceStripeConfig
+	chunkCap int
+
+	readyLegs chan *stripeLeg
+
+	legsMu    sync.Mutex
+	legs      []*stripeLeg
+	nextLegID uint64
+	sendCount atomic.Int32
+	recvCount atomic.Int32
+
+	rxMu           sync.Mutex
+	rxCond         *sync.Cond
+	nextDeliverSeq uint64
+	rxEOF          bool
+	rxAborted      bool
+
+	app        net.Conn
+	appReadTCP *net.TCPConn
+	appWrtTCP  *net.TCPConn
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	sendDone  chan struct{}
+	done      chan struct{}
+	abortOnce sync.Once
+	aborted   atomic.Bool
+	wg        sync.WaitGroup
+	monitorWg sync.WaitGroup
+}
+
+// NewSpliceStripePump creates a SpliceStripePump over initialLegs.
+func NewSpliceStripePump(cfg SpliceStripeConfig, initialLegs []SpliceStripeLegSpec) *SpliceStripePump {
+	chunkCap := dynamicPipeCapacity(cfg.ChunkCap)
+	p := &SpliceStripePump{
+		cfg:       cfg,
+		chunkCap:  chunkCap,
+		readyLegs: make(chan *stripeLeg, 64),
+		sendDone:  make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	p.rxCond = sync.NewCond(&p.rxMu)
+	for _, spec := range initialLegs {
+		if spec.Conn != nil {
+			p.registerLeg(spec.Conn, spec.Born, spec.Dir, false)
+		}
+	}
+	return p
+}
+
+func (p *SpliceStripePump) registerLeg(conn net.Conn, born time.Time, dir network.DialDirection, startLoops bool) *stripeLeg {
+	if born.IsZero() {
+		born = time.Now()
+	}
+	p.legsMu.Lock()
+	p.nextLegID++
+	id := p.nextLegID
+	l := &stripeLeg{
+		id:       id,
+		conn:     conn,
+		writeTCP: unwrapWriteTCPConn(conn),
+		dir:      dir,
+		born:     born,
+		jobCh:    make(chan stripeJob, 1),
+	}
+	p.legs = append(p.legs, l)
+	p.legsMu.Unlock()
+
+	if dir != network.DirDownload {
+		p.sendCount.Add(1)
+	}
+	if dir != network.DirUpload {
+		p.recvCount.Add(1)
+	}
+	if startLoops {
+		p.startLegWorkers(l)
+	}
+	return l
+}
+
+// AddLeg hot-adds a new leg to a running SpliceStripePump.
+func (p *SpliceStripePump) AddLeg(conn net.Conn, born time.Time, dir network.DialDirection) error {
+	if conn == nil {
+		return errors.New("splice stripe: nil leg")
+	}
+	if p.aborted.Load() {
+		conn.Close()
+		return errors.New("splice stripe: pump aborted")
+	}
+	select {
+	case <-p.done:
+		conn.Close()
+		return errors.New("splice stripe: pump finished")
+	default:
+	}
+	p.registerLeg(conn, born, dir, true)
+	return nil
+}
+
+// RetireLeg requests a graceful retirement of leg id (used by tests and monitor).
+func (p *SpliceStripePump) RetireLeg(id uint64) bool {
+	p.legsMu.Lock()
+	defer p.legsMu.Unlock()
+	for _, l := range p.legs {
+		if l.id == id && !l.sendRetired.Load() {
+			l.retireReq.Store(true)
+			return true
+		}
+	}
+	return false
+}
+
+// LegIDs returns currently registered leg IDs.
+func (p *SpliceStripePump) LegIDs() []uint64 {
+	p.legsMu.Lock()
+	defer p.legsMu.Unlock()
+	out := make([]uint64, 0, len(p.legs))
+	for _, l := range p.legs {
+		if !l.sendRetired.Load() {
+			out = append(out, l.id)
+		}
+	}
+	return out
+}
+
+// Close aborts the pump and closes all legs and pipes.
+func (p *SpliceStripePump) Close() error {
+	if p != nil {
+		p.abort()
+	}
+	return nil
+}
+
+func (p *SpliceStripePump) abort() {
+	p.abortOnce.Do(func() {
+		p.aborted.Store(true)
+		if p.cancel != nil {
+			p.cancel()
+		}
+		p.rxMu.Lock()
+		p.rxAborted = true
+		p.rxCond.Broadcast()
+		p.rxMu.Unlock()
+
+		if p.app != nil {
+			p.app.Close()
+		}
+		p.legsMu.Lock()
+		legs := append([]*stripeLeg(nil), p.legs...)
+		p.legsMu.Unlock()
+		for _, l := range legs {
+			if l.conn != nil {
+				l.conn.Close()
+			}
+			if l.pipe != nil {
+				l.pipe.Close()
+			}
+		}
+	})
+}
+
+func (p *SpliceStripePump) startLegWorkers(l *stripeLeg) {
+	if l.dir != network.DirDownload {
+		if p.appReadTCP != nil && l.writeTCP != nil {
+			if pipe, err := newSplicePipe(p.chunkCap); err == nil {
+				l.pipe = pipe
+			}
+		}
+		p.wg.Add(1)
+		go p.runSendLeg(l)
+	}
+	if l.dir != network.DirUpload {
+		p.wg.Add(1)
+		go p.runRecvLeg(l)
+	}
+}
+
+// RunDirect runs the striped pump directly over app until both directions
+// complete or ctx is cancelled. It implements DirectPump for PumpSwapper.
+func (p *SpliceStripePump) RunDirect(ctx context.Context, app net.Conn) {
+	if app == nil {
+		close(p.done)
+		p.abort()
+		return
+	}
+	p.ctx, p.cancel = context.WithCancel(ctx)
+	p.app = app
+	p.appReadTCP = unwrapTCPConn(app)
+	p.appWrtTCP = unwrapWriteTCPConn(app)
+
+	go func() {
+		select {
+		case <-p.ctx.Done():
+			p.abort()
+		case <-p.done:
+		}
+	}()
+
+	p.legsMu.Lock()
+	initial := append([]*stripeLeg(nil), p.legs...)
+	p.legsMu.Unlock()
+	if len(initial) == 0 {
+		close(p.done)
+		p.abort()
+		return
+	}
+	for _, l := range initial {
+		p.startLegWorkers(l)
+	}
+
+	p.wg.Add(1)
+	go p.runAppReader()
+
+	if p.cfg.RequestLeg != nil {
+		p.monitorWg.Add(1)
+		go p.runMonitor()
+	}
+
+	p.wg.Wait()
+	if p.cfg.Logger != nil {
+		p.cfg.Logger.Debugf("splice stripe RunDirect finished (aborted=%v, rxEOF=%v)", p.aborted.Load(), p.rxEOF)
+	}
+	close(p.done)
+	p.monitorWg.Wait()
+	p.abort()
+}
+
+func (p *SpliceStripePump) runAppReader() {
+	defer p.wg.Done()
+	var nextSeq uint64
+
+	popReady := func() (*stripeLeg, bool) {
+		for {
+			select {
+			case <-p.ctx.Done():
+				return nil, false
+			case l := <-p.readyLegs:
+				if l == nil {
+					continue
+				}
+				if l.retireReq.Load() && p.sendCount.Load() > 1 {
+					select {
+					case l.jobCh <- stripeJob{retire: true}:
+					case <-p.ctx.Done():
+						return nil, false
+					}
+					continue
+				}
+				return l, true
+			}
+		}
+	}
+
+	for {
+		l, ok := popReady()
+		if !ok {
+			return
+		}
+
+		var n int
+		var err error
+		var spliced bool
+		var bufPtr *[]byte
+
+		if l.pipe != nil && p.appReadTCP != nil {
+			n, err = l.pipe.SpliceFromTCP(p.appReadTCP, p.chunkCap)
+			if err == nil && n > 0 {
+				spliced = true
+			}
+		} else {
+			bufPtr = copyBufferPool.Get().(*[]byte)
+			buf := *bufPtr
+			n, err = p.app.Read(buf)
+			if n == 0 && err != nil {
+				copyBufferPool.Put(bufPtr)
+				bufPtr = nil
+			}
+		}
+
+		if n > 0 {
+			seq := nextSeq
+			nextSeq++
+			select {
+			case l.jobCh <- stripeJob{seq: seq, n: n, spliced: spliced, bufPtr: bufPtr}:
+			case <-p.ctx.Done():
+				if bufPtr != nil {
+					copyBufferPool.Put(bufPtr)
+				}
+				return
+			}
+		} else if bufPtr != nil {
+			copyBufferPool.Put(bufPtr)
+		}
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				eofLeg, ok := popReady()
+				if !ok {
+					return
+				}
+				select {
+				case eofLeg.jobCh <- stripeJob{seq: nextSeq, eof: true}:
+				case <-p.ctx.Done():
+				}
+				close(p.sendDone)
+				return
+			}
+			if p.cfg.Logger != nil {
+				p.cfg.Logger.Debugf("splice stripe appReader err: %v", err)
+			}
+			p.abort()
+			return
+		}
+	}
+}
+
+func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg) {
+	if l.sendRetired.CompareAndSwap(false, true) {
+		p.sendCount.Add(-1)
+		var hdr [stripeHdrLen]byte
+		hdr[0] = stripeFlagRetire
+		_ = writeFullRaw(l.conn, hdr[:])
+		closeWrite(l.conn)
+		if l.dir == network.DirUpload || l.recvRetired.Load() {
+			l.conn.Close()
+		}
+	}
+}
+
+func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
+	defer p.wg.Done()
+	defer func() {
+		if l.pipe != nil {
+			l.pipe.Close()
+		}
+	}()
+
+	for {
+		if l.retireReq.Load() && p.sendCount.Load() > 1 {
+			p.sendRetireFrame(l)
+			return
+		}
+
+		select {
+		case p.readyLegs <- l:
+		case <-p.sendDone:
+			p.sendRetireFrame(l)
+			return
+		case <-p.ctx.Done():
+			return
+		}
+
+		var job stripeJob
+		select {
+		case job = <-l.jobCh:
+		case <-p.sendDone:
+			p.sendRetireFrame(l)
+			return
+		case <-p.ctx.Done():
+			return
+		}
+
+		if job.retire {
+			p.sendRetireFrame(l)
+			return
+		}
+
+		var hdr [stripeHdrLen]byte
+		if job.eof {
+			hdr[0] = stripeFlagEOF
+			binary.BigEndian.PutUint64(hdr[1:9], job.seq)
+			if err := writeFullRaw(l.conn, hdr[:]); err != nil {
+				p.abort()
+				return
+			}
+			closeWrite(l.conn)
+			return
+		}
+
+		hdr[0] = stripeFlagData
+		binary.BigEndian.PutUint64(hdr[1:9], job.seq)
+		binary.BigEndian.PutUint32(hdr[9:13], uint32(job.n))
+
+		start := time.Now()
+		var werr error
+		if job.spliced && l.pipe != nil && l.writeTCP != nil {
+			setTCPCork(l.writeTCP, true)
+			werr = writeFullRaw(l.conn, hdr[:])
+			if werr == nil {
+				_, werr = l.pipe.SpliceToTCP(l.writeTCP, job.n)
+			}
+			setTCPCork(l.writeTCP, false)
+		} else if job.bufPtr != nil {
+			payload := (*job.bufPtr)[:job.n]
+			if l.writeTCP != nil && unwrapTCPConn(l.conn) == l.writeTCP {
+				bufs := net.Buffers{hdr[:], payload}
+				_, werr = bufs.WriteTo(l.writeTCP)
+			} else {
+				werr = writeFullRaw(l.conn, hdr[:])
+				if werr == nil {
+					werr = writeFullRaw(l.conn, payload)
+				}
+			}
+			copyBufferPool.Put(job.bufPtr)
+		}
+
+		if werr != nil {
+			if p.cfg.Logger != nil {
+				p.cfg.Logger.Debugf("splice stripe sendLeg %d write err: %v", l.id, werr)
+			}
+			p.abort()
+			return
+		}
+
+		l.recordRate(job.n, time.Since(start))
+		if p.cfg.Sniffer && p.cfg.Usage != nil {
+			p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(job.n))
+		}
+	}
+}
+
+func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
+	defer p.wg.Done()
+	var hdr [stripeHdrLen]byte
+
+	for {
+		if _, err := io.ReadFull(l.conn, hdr[:]); err != nil {
+			p.rxMu.Lock()
+			done := p.rxEOF || p.rxAborted
+			p.rxMu.Unlock()
+			if done || l.recvRetired.Load() {
+				return
+			}
+			if p.cfg.Logger != nil {
+				p.cfg.Logger.Debugf("splice stripe recvLeg %d hdr read err: %v", l.id, err)
+			}
+			p.abort()
+			return
+		}
+
+		flags := hdr[0]
+		seq := binary.BigEndian.Uint64(hdr[1:9])
+		length := binary.BigEndian.Uint32(hdr[9:13])
+
+		if flags == stripeFlagRetire {
+			l.recvRetired.Store(true)
+			if l.dir == network.DirDownload || l.sendRetired.Load() {
+				l.conn.Close()
+			}
+			return
+		}
+		if flags == stripeFlagAbort || length > stripeMaxChunkLen {
+			if p.cfg.Logger != nil {
+				p.cfg.Logger.Debugf("splice stripe recvLeg %d abort/invalid frame flags=%d len=%d", l.id, flags, length)
+			}
+			p.abort()
+			return
+		}
+
+		p.rxMu.Lock()
+		for !p.rxAborted && !p.rxEOF && p.nextDeliverSeq != seq {
+			p.rxCond.Wait()
+		}
+		if p.rxAborted || p.rxEOF {
+			p.rxMu.Unlock()
+			return
+		}
+		p.rxMu.Unlock()
+
+		if flags == stripeFlagEOF {
+			closeWrite(p.app)
+			p.rxMu.Lock()
+			p.rxEOF = true
+			p.nextDeliverSeq++
+			p.rxCond.Broadcast()
+			p.rxMu.Unlock()
+			return
+		}
+
+		if flags != stripeFlagData {
+			p.abort()
+			return
+		}
+
+		if length > 0 {
+			dst := p.app
+			if p.appWrtTCP != nil {
+				dst = p.appWrtTCP
+			}
+			src := l.conn
+			if tc := unwrapTCPConn(l.conn); tc != nil {
+				src = tc
+			}
+			n, err := copyRawN(dst, src, int64(length))
+			if p.cfg.Sniffer && n > 0 && p.cfg.Usage != nil {
+				p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(n))
+			}
+			if err != nil {
+				if p.cfg.Logger != nil {
+					p.cfg.Logger.Debugf("splice stripe recvLeg %d payload copy err (len=%d): %v", l.id, length, err)
+				}
+				p.abort()
+				return
+			}
+		}
+
+		p.rxMu.Lock()
+		p.nextDeliverSeq++
+		p.rxCond.Broadcast()
+		p.rxMu.Unlock()
+	}
+}
+
+func (p *SpliceStripePump) runMonitor() {
+	defer p.monitorWg.Done()
+	interval := 3 * time.Second
+	if p.cfg.MaxConnAge > 0 {
+		interval = p.cfg.MaxConnAge / 10
+		if interval < time.Second {
+			interval = time.Second
+		} else if interval > 5*time.Second {
+			interval = 5 * time.Second
+		}
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var lastRotate time.Time
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-p.done:
+			return
+		case <-ticker.C:
+		}
+
+		if !lastRotate.IsZero() && time.Since(lastRotate) < 2*time.Second {
+			continue
+		}
+
+		p.legsMu.Lock()
+		var active []*stripeLeg
+		var rates []float64
+		var zeroBackoffSibling bool
+		for _, l := range p.legs {
+			if l.sendRetired.Load() || l.retireReq.Load() || l.dir == network.DirDownload {
+				continue
+			}
+			active = append(active, l)
+			if l.samples.Load() >= 4 {
+				if r := l.rate(); r > 0 {
+					rates = append(rates, r)
+				}
+			}
+			if d, ok := network.TCPDeliveryInfo(l.conn); ok && d.Backoff == 0 {
+				zeroBackoffSibling = true
+			}
+		}
+		p.legsMu.Unlock()
+
+		var medianRate float64
+		if len(rates) >= 2 {
+			sort.Float64s(rates)
+			medianRate = rates[len(rates)/2]
+		}
+
+		var candidate *stripeLeg
+		now := time.Now()
+		for _, l := range active {
+			if p.cfg.MaxConnAge > 0 && now.Sub(l.born) >= p.cfg.MaxConnAge*4/5 {
+				candidate = l
+				break
+			}
+			if len(active) >= 2 && medianRate > 0 && l.samples.Load() >= 4 {
+				if r := l.rate(); r > 0 && r < medianRate*0.25 && !math.IsNaN(r) {
+					candidate = l
+					break
+				}
+			}
+			if len(active) >= 2 && zeroBackoffSibling {
+				if d, ok := network.TCPDeliveryInfo(l.conn); ok && d.Backoff >= 2 {
+					if l.backoffRun.Add(1) >= 2 {
+						candidate = l
+						break
+					}
+				} else {
+					l.backoffRun.Store(0)
+				}
+			}
+		}
+
+		if candidate == nil {
+			continue
+		}
+
+		reqCtx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+		newConn, born, err := p.cfg.RequestLeg(reqCtx, candidate.dir)
+		cancel()
+		if err != nil {
+			continue
+		}
+		if err := p.AddLeg(newConn, born, candidate.dir); err != nil {
+			continue
+		}
+		candidate.retireReq.Store(true)
+		lastRotate = time.Now()
+	}
+}
+
+func writeFullRaw(c net.Conn, b []byte) error {
+	for len(b) > 0 {
+		n, err := c.Write(b)
+		if n > 0 {
+			b = b[n:]
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unwrapWriteTCPConn returns the underlying *net.TCPConn for writes (safe even
+// when a DetachedRawConn still has unread read-ahead bytes in its read buffer).
+func unwrapWriteTCPConn(c net.Conn) *net.TCPConn {
+	for i := 0; i < 8 && c != nil; i++ {
+		if tc, ok := c.(*net.TCPConn); ok {
+			return tc
+		}
+		if dr, ok := c.(*DetachedRawConn); ok {
+			c = dr.NetConn()
+			continue
+		}
+		if nc, ok := c.(interface{ NetConn() net.Conn }); ok {
+			next := nc.NetConn()
+			if next == c {
+				return nil
+			}
+			c = next
+			continue
+		}
+		if uc, ok := c.(interface{ UnderlyingConn() net.Conn }); ok {
+			next := uc.UnderlyingConn()
+			if next == c {
+				return nil
+			}
+			c = next
+			continue
+		}
+		return nil
+	}
+	return nil
+}

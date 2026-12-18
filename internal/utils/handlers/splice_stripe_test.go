@@ -1,0 +1,334 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/musix/backhaul/internal/utils/network"
+)
+
+func stripeTCPPair(tb testing.TB) (*net.TCPConn, *net.TCPConn) {
+	tb.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	type res struct {
+		c   *net.TCPConn
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			ch <- res{err: err}
+			return
+		}
+		ch <- res{c: c.(*net.TCPConn)}
+	}()
+
+	dc, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		tb.Fatalf("dial: %v", err)
+	}
+	ac := <-ch
+	if ac.err != nil {
+		dc.Close()
+		tb.Fatalf("accept: %v", ac.err)
+	}
+	tb.Cleanup(func() {
+		dc.Close()
+		ac.c.Close()
+	})
+	return dc.(*net.TCPConn), ac.c
+}
+
+func TestSpliceStripeBasicAndLargeTransfer(t *testing.T) {
+	for _, size := range []int{1, 64 << 10, 8 << 20} {
+		appASide, pumpAApp := stripeTCPPair(t)
+		appBSide, pumpBApp := stripeTCPPair(t)
+
+		const numLegs = 3
+		legsA := make([]SpliceStripeLegSpec, numLegs)
+		legsB := make([]SpliceStripeLegSpec, numLegs)
+		now := time.Now()
+		for i := 0; i < numLegs; i++ {
+			a, b := stripeTCPPair(t)
+			legsA[i] = SpliceStripeLegSpec{Conn: a, Born: now, Dir: network.DirAny}
+			legsB[i] = SpliceStripeLegSpec{Conn: b, Born: now, Dir: network.DirAny}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 256 << 10}, legsA)
+		pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 256 << 10}, legsB)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+		go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+		payloadUp := make([]byte, size)
+		payloadDown := make([]byte, size)
+		_, _ = rand.Read(payloadUp)
+		_, _ = rand.Read(payloadDown)
+		sumUp := sha256.Sum256(payloadUp)
+		sumDown := sha256.Sum256(payloadDown)
+
+		errCh := make(chan error, 4)
+		go func() {
+			_, err := appASide.Write(payloadUp)
+			_ = appASide.CloseWrite()
+			errCh <- err
+		}()
+		go func() {
+			_, err := appBSide.Write(payloadDown)
+			_ = appBSide.CloseWrite()
+			errCh <- err
+		}()
+
+		recvUp := make([]byte, size)
+		recvDown := make([]byte, size)
+		go func() {
+			_, err := io.ReadFull(appBSide, recvUp)
+			if err == nil {
+				var extra [1]byte
+				if n, rerr := appBSide.Read(extra[:]); n != 0 || rerr != io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+			}
+			errCh <- err
+		}()
+		go func() {
+			_, err := io.ReadFull(appASide, recvDown)
+			if err == nil {
+				var extra [1]byte
+				if n, rerr := appASide.Read(extra[:]); n != 0 || rerr != io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+			}
+			errCh <- err
+		}()
+
+		for i := 0; i < 4; i++ {
+			if err := <-errCh; err != nil {
+				t.Fatalf("size=%d transfer err: %v", size, err)
+			}
+		}
+		if sha256.Sum256(recvUp) != sumUp {
+			t.Fatalf("size=%d upload sha256 mismatch", size)
+		}
+		if sha256.Sum256(recvDown) != sumDown {
+			t.Fatalf("size=%d download sha256 mismatch", size)
+		}
+		wg.Wait()
+	}
+}
+
+type pacedConn struct {
+	net.Conn
+	delay time.Duration
+	bytes atomic.Int64
+}
+
+func (p *pacedConn) Write(b []byte) (int, error) {
+	if p.delay > 0 {
+		time.Sleep(p.delay)
+	}
+	n, err := p.Conn.Write(b)
+	p.bytes.Add(int64(n))
+	return n, err
+}
+
+func TestSpliceStripeWorkStealingUnderThrottledLeg(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	fastA, fastB := stripeTCPPair(t)
+	slowARaw, slowB := stripeTCPPair(t)
+	slowA := &pacedConn{Conn: slowARaw, delay: 40 * time.Millisecond}
+
+	now := time.Now()
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 128 << 10}, []SpliceStripeLegSpec{
+		{Conn: fastA, Born: now, Dir: network.DirAny},
+		{Conn: slowA, Born: now, Dir: network.DirAny},
+	})
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 128 << 10}, []SpliceStripeLegSpec{
+		{Conn: fastB, Born: now, Dir: network.DirAny},
+		{Conn: slowB, Born: now, Dir: network.DirAny},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	const total = 4 << 20
+	payload := bytes.Repeat([]byte("backhaul-worksteal!"), total/19+1)[:total]
+	go func() {
+		_, _ = appASide.Write(payload)
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+	wg.Wait()
+
+	// Fast leg should carry the overwhelming majority of bytes.
+	if slowBytes := slowA.bytes.Load(); slowBytes > total/2 {
+		t.Fatalf("expected work-stealing to shift load off slow leg, slowBytes=%d total=%d", slowBytes, total)
+	}
+}
+
+func TestSpliceStripeHotAddAndRetireMidStream(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	a1, b1 := stripeTCPPair(t)
+	a2, b2 := stripeTCPPair(t)
+	a3, b3 := stripeTCPPair(t)
+
+	now := time.Now()
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{
+		{Conn: a1, Born: now, Dir: network.DirAny},
+		{Conn: a2, Born: now, Dir: network.DirAny},
+	})
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{
+		{Conn: b1, Born: now, Dir: network.DirAny},
+		{Conn: b2, Born: now, Dir: network.DirAny},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	const total = 6 << 20
+	payload := make([]byte, total)
+	_, _ = rand.Read(payload)
+	wantSum := sha256.Sum256(payload)
+
+	go func() {
+		// Write first half, hot-add leg 3 and retire leg 1, then write second half.
+		_, _ = appASide.Write(payload[:total/2])
+		if err := pB.AddLeg(b3, time.Now(), network.DirAny); err != nil {
+			t.Errorf("pB.AddLeg: %v", err)
+		}
+		if err := pA.AddLeg(a3, time.Now(), network.DirAny); err != nil {
+			t.Errorf("pA.AddLeg: %v", err)
+		}
+		pA.RetireLeg(1)
+		_, _ = appASide.Write(payload[total/2:])
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatalf("payload sha256 mismatch after mid-stream hot-add + retire (got %d bytes)", len(got))
+	}
+	wg.Wait()
+}
+
+func TestSpliceStripeAutoDegradationRotation(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	a1, b1 := stripeTCPPair(t)
+	a2, b2 := stripeTCPPair(t)
+	a3, b3 := stripeTCPPair(t)
+
+	var requested atomic.Int32
+	oldBorn := time.Now().Add(-10 * time.Second)
+	freshBorn := time.Now()
+
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{
+		{Conn: b1, Born: freshBorn, Dir: network.DirAny},
+		{Conn: b2, Born: freshBorn, Dir: network.DirAny},
+	})
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{
+		ChunkCap:   64 << 10,
+		MaxConnAge: 5 * time.Second, // triggers age-based proactive rotation of leg 1
+		RequestLeg: func(ctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
+			if requested.Add(1) == 1 {
+				if err := pB.AddLeg(b3, time.Now(), dir); err != nil {
+					return nil, time.Time{}, err
+				}
+				return a3, time.Now(), nil
+			}
+			return nil, time.Time{}, context.Canceled
+		},
+	}, []SpliceStripeLegSpec{
+		{Conn: a1, Born: oldBorn, Dir: network.DirAny},
+		{Conn: a2, Born: freshBorn, Dir: network.DirAny},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	// Stream steadily for > 1.2s so the monitor ticks (min interval = 1s) and rotates leg 1.
+	const chunk = 64 << 10
+	const chunks = 40
+	want := make([]byte, 0, chunk*chunks)
+	doneWrite := make(chan struct{})
+	go func() {
+		defer close(doneWrite)
+		for i := 0; i < chunks; i++ {
+			b := make([]byte, chunk)
+			_, _ = rand.Read(b)
+			want = append(want, b...)
+			if _, err := appASide.Write(b); err != nil {
+				return
+			}
+			time.Sleep(35 * time.Millisecond)
+		}
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(appBSide)
+	<-doneWrite
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("payload mismatch after auto-rotation: got %d want %d", len(got), len(want))
+	}
+	wg.Wait()
+
+	if requested.Load() < 1 {
+		t.Fatalf("expected monitor to request a replacement leg for aged leg 1")
+	}
+}

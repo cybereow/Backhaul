@@ -192,7 +192,7 @@ func prepareDialCandidates(
 	if len(ips) == 1 {
 		return host, port, dialer, ips, nil
 	}
-	return host, port, dialer, defaultIPHealth.orderIPs(ips, time.Now()), nil
+	return host, port, dialer, defaultIPHealth.orderIPsForDir(ips, DialDirectionFromContext(ctx), time.Now()), nil
 }
 
 func finishTCPConn(conn net.Conn, nodelay bool) (*net.TCPConn, error) {

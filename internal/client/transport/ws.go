@@ -68,11 +68,13 @@ type WsTransport struct {
 	rawProbeWake chan struct{}
 	// rawFlows holds the raw flows that can be moved, by id, so that a connection
 	// the server hands over for a move finds its flow.
-	rawFlows    sync.Map
-	rawSwapMu   sync.Mutex
-	rawSwappers map[uint64]*handlers.PumpSwapper
-	rawGone     goneFlows
-	gov         *dialGovernor
+	rawFlows         sync.Map
+	rawSwapMu        sync.Mutex
+	rawSwappers      map[uint64]*handlers.PumpSwapper
+	rawStripeGroups  map[uint64]*rawStripeGroup
+	rawActiveStripes map[uint64]*handlers.SpliceStripePump
+	rawGone          goneFlows
+	gov              *dialGovernor
 }
 type WsConfig struct {
 	RemoteAddr    string
@@ -103,6 +105,8 @@ type WsConfig struct {
 	MSS              int
 	TLSVerify        bool // wss: verify the server certificate during the TLS handshake
 	TLSFragment      bool // wss: fragment the TLS ClientHello record across small TCP segments
+	RawStripe        int  // 0/1 = disabled; >= 2 = allow zero-copy splice(2) chunked striping
+	RawSplitDir      bool // allow half-duplex split-direction raw legs and directional edge IP bias
 }
 
 func (c *WsTransport) dialOptions() []network.DialOption {
@@ -799,9 +803,17 @@ func (c *WsTransport) tunnelDialer() {
 	}
 
 	// Dial to the tunnel server (retry=1 so dialGovernor controls retry pacing).
+	dialCtx := ctx
+	if c.config.RawSplitDir {
+		if atomic.LoadInt32(&c.dialSeq)%2 == 0 {
+			dialCtx = network.WithDialDirection(ctx, network.DirUpload)
+		} else {
+			dialCtx = network.WithDialDirection(ctx, network.DirDownload)
+		}
+	}
 	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
-	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
+	tunnelConn, err := network.WebSocketDialer(dialCtx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
 	releaseGov()
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)

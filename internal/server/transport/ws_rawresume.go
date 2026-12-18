@@ -43,6 +43,8 @@ type rawResumableFlow struct {
 	born    time.Time
 	epoch   uint64
 	curDead <-chan struct{}
+
+	bulkTried atomic.Bool
 }
 
 func (f *rawResumableFlow) setTunnel(born time.Time, dead <-chan struct{}) {
@@ -123,6 +125,14 @@ func (s *WsTransport) runRawResumableFlow(
 		replay:     grant != nil,
 		born:       bornAt,
 		curDead:    leg.DeadCh(),
+	}
+	if allowOffload && (s.config.RawStripe >= 2 || s.config.RawSplitDir) {
+		sw.OnBulkTrigger(func() bool {
+			if f.bulkTried.CompareAndSwap(false, true) {
+				g.start(func() { s.promoteRawBulk(ctx, f) })
+			}
+			return true
+		})
 	}
 	idHex := formatRawFlowID(flowID)
 	s.flows.Store(idHex, f)
@@ -383,4 +393,229 @@ func (s *WsTransport) reopenRawFlow(ctx context.Context, f *rawResumableFlow) er
 	}
 	s.logger.Debugf("raw flow %016x opened again on another connection: the client had not seen it", f.id)
 	return nil
+}
+
+func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
+	if !f.sw.Swappable() {
+		return
+	}
+	g := f.g
+	remotePort := 0
+	if ta, ok := f.userConn.LocalAddr().(*net.TCPAddr); ok {
+		remotePort = ta.Port
+	}
+
+	if s.config.RawStripe >= 2 {
+		nTarget := s.config.RawStripe
+		if nTarget > 15 {
+			nTarget = 15
+		}
+		type claimedLeg struct {
+			tc  *TunnelChannel
+			leg *handlers.DetachedRawConn
+			raw net.Conn
+		}
+		claimed := make([]claimedLeg, 0, nTarget)
+		for i := 0; i < nTarget; i++ {
+			tc, err := s.claimRawTunnelWithGen(ctx, g, 1500*time.Millisecond)
+			if err != nil {
+				break
+			}
+			claimed = append(claimed, claimedLeg{tc: tc})
+		}
+		if len(claimed) < 2 {
+			for _, c := range claimed {
+				c.tc.conn.Close()
+				g.release(c.tc.conn)
+			}
+			f.sw.ClearBulkTrigger()
+			return
+		}
+
+		actualCount := byte(len(claimed))
+		verdictOK := make([]bool, len(claimed))
+		var vwg sync.WaitGroup
+		for i := range claimed {
+			flags := actualCount
+			if i == 0 {
+				flags |= utils.AttachFlagPrimary
+			}
+			if s.config.RawSplitDir {
+				flags |= utils.AttachFlagSplitDir
+			}
+			msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSpliceStripe, flags)
+			if err := claimed[i].tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
+				claimed[i].tc.conn.Close()
+				g.release(claimed[i].tc.conn)
+				continue
+			}
+			left, raw := claimed[i].tc.conn.Detach()
+			leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(claimed[i].tc.conn) })
+			claimed[i].leg = leg
+			claimed[i].raw = raw
+			vwg.Add(1)
+			go func(idx int, l *handlers.DetachedRawConn) {
+				defer vwg.Done()
+				_ = l.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
+				accept, _, err := utils.ReadAttachVerdict(l)
+				if err == nil && accept {
+					_ = l.SetDeadline(time.Time{})
+					verdictOK[idx] = true
+				}
+			}(i, leg)
+		}
+		vwg.Wait()
+
+		allOK := true
+		for _, ok := range verdictOK {
+			if !ok {
+				allOK = false
+				break
+			}
+		}
+		if !allOK {
+			for _, c := range claimed {
+				if c.leg != nil {
+					c.leg.Close()
+				}
+			}
+			f.sw.ClearBulkTrigger()
+			return
+		}
+
+		legs := make([]net.Conn, len(claimed))
+		specs := make([]handlers.SpliceStripeLegSpec, len(claimed))
+		for i, c := range claimed {
+			legs[i] = c.leg
+			specs[i] = handlers.SpliceStripeLegSpec{Conn: c.leg, Born: c.tc.born, Dir: network.DirAny}
+			s.clampActiveFlowSockets(c.raw, f.userConn)
+		}
+
+		err := f.sw.Promote(ctx, legs, func() (net.Conn, error) {
+			pump := handlers.NewSpliceStripePump(handlers.SpliceStripeConfig{
+				MaxConnAge: s.config.MaxConnAge,
+				Usage:      s.usageMonitor,
+				RemotePort: remotePort,
+				Sniffer:    s.config.Sniffer,
+				Logger:     s.logger,
+				RequestLeg: func(rctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
+					tc, err := s.claimRawTunnelWithGen(rctx, g, 2*time.Second)
+					if err != nil {
+						return nil, time.Time{}, err
+					}
+					msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSpliceAddLeg, 0)
+					if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
+						tc.conn.Close()
+						g.release(tc.conn)
+						return nil, time.Time{}, err
+					}
+					left, raw := tc.conn.Detach()
+					leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tc.conn) })
+					_ = leg.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
+					accept, _, err := utils.ReadAttachVerdict(leg)
+					if err != nil || !accept {
+						leg.Close()
+						if err != nil {
+							return nil, time.Time{}, err
+						}
+						return nil, time.Time{}, errAttachRefused
+					}
+					_ = leg.SetDeadline(time.Time{})
+					s.clampActiveFlowSockets(raw, f.userConn)
+					return leg, tc.born, nil
+				},
+			}, specs)
+			return handlers.AsDirectPumpConn(pump), nil
+		})
+		if err != nil {
+			for _, c := range claimed {
+				c.leg.Close()
+			}
+			f.sw.ClearBulkTrigger()
+		} else {
+			s.moves.Add(1)
+			s.logger.Debugf("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
+		}
+		return
+	}
+
+	if s.config.RawSplitDir {
+		tcUp, err1 := s.claimRawTunnelWithGen(ctx, g, 1500*time.Millisecond)
+		if err1 != nil {
+			f.sw.ClearBulkTrigger()
+			return
+		}
+		tcDown, err2 := s.claimRawTunnelWithGen(ctx, g, 1500*time.Millisecond)
+		if err2 != nil {
+			tcUp.conn.Close()
+			g.release(tcUp.conn)
+			f.sw.ClearBulkTrigger()
+			return
+		}
+
+		msgUp := fmt.Sprintf("%s%s|%d|0", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSplitDir)
+		msgDown := fmt.Sprintf("%s%s|%d|1", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSplitDir)
+		if err := tcUp.conn.WriteMessage(network.TextMessage, []byte(msgUp)); err != nil {
+			tcUp.conn.Close()
+			g.release(tcUp.conn)
+			tcDown.conn.Close()
+			g.release(tcDown.conn)
+			f.sw.ClearBulkTrigger()
+			return
+		}
+		if err := tcDown.conn.WriteMessage(network.TextMessage, []byte(msgDown)); err != nil {
+			tcUp.conn.Close()
+			g.release(tcUp.conn)
+			tcDown.conn.Close()
+			g.release(tcDown.conn)
+			f.sw.ClearBulkTrigger()
+			return
+		}
+		leftUp, rawUp := tcUp.conn.Detach()
+		upLeg := handlers.NewDetachedRawConn(rawUp, leftUp, func() { g.release(tcUp.conn) })
+		leftDown, rawDown := tcDown.conn.Detach()
+		downLeg := handlers.NewDetachedRawConn(rawDown, leftDown, func() { g.release(tcDown.conn) })
+
+		var okUp, okDown bool
+		var vwg sync.WaitGroup
+		vwg.Add(2)
+		go func() {
+			defer vwg.Done()
+			_ = upLeg.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
+			accept, _, err := utils.ReadAttachVerdict(upLeg)
+			if err == nil && accept {
+				_ = upLeg.SetDeadline(time.Time{})
+				okUp = true
+			}
+		}()
+		go func() {
+			defer vwg.Done()
+			_ = downLeg.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
+			accept, _, err := utils.ReadAttachVerdict(downLeg)
+			if err == nil && accept {
+				_ = downLeg.SetDeadline(time.Time{})
+				okDown = true
+			}
+		}()
+		vwg.Wait()
+		if !okUp || !okDown {
+			upLeg.Close()
+			downLeg.Close()
+			f.sw.ClearBulkTrigger()
+			return
+		}
+		s.clampActiveFlowSockets(rawUp, f.userConn)
+		s.clampActiveFlowSockets(rawDown, f.userConn)
+		err := f.sw.Promote(ctx, []net.Conn{upLeg, downLeg}, func() (net.Conn, error) {
+			return handlers.AsDirectPumpConn(handlers.NewSplitDirPump(upLeg, downLeg, s.usageMonitor, remotePort, s.config.Sniffer)), nil
+		})
+		if err != nil {
+			upLeg.Close()
+			downLeg.Close()
+			f.sw.ClearBulkTrigger()
+		} else {
+			s.moves.Add(1)
+			s.logger.Debugf("raw flow %016x promoted to split-direction zero-copy legs", f.id)
+		}
+	}
 }

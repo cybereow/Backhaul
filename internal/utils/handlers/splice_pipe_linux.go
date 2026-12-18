@@ -181,11 +181,9 @@ func (p *splicePipe) Close() {
 	p.closeOnce.Do(func() {
 		if p.rfd >= 0 {
 			_ = unix.Close(p.rfd)
-			p.rfd = -1
 		}
 		if p.wfd >= 0 {
 			_ = unix.Close(p.wfd)
-			p.wfd = -1
 		}
 	})
 }

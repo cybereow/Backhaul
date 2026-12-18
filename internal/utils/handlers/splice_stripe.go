@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"net"
 	"sort"
 	"sync"
@@ -16,6 +15,13 @@ import (
 	"github.com/musix/backhaul/internal/web"
 	"github.com/sirupsen/logrus"
 )
+
+var stripeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, stripeHdrLen+dynamicPipeCapacity(0))
+		return &b
+	},
+}
 
 const (
 	stripeFlagData   byte = 0x01
@@ -66,32 +72,8 @@ type stripeLeg struct {
 	sendRetired atomic.Bool
 	recvRetired atomic.Bool
 	samples     atomic.Int64
-	backoffRun atomic.Int32
-
-	rateMu   sync.Mutex
-	ewmaRate float64
-}
-
-func (l *stripeLeg) recordRate(bytes int, d time.Duration) {
-	if bytes <= 0 || d <= 0 {
-		return
-	}
-	rate := float64(bytes) / d.Seconds()
-	l.rateMu.Lock()
-	if l.ewmaRate <= 0 {
-		l.ewmaRate = rate
-	} else {
-		l.ewmaRate = 0.3*rate + 0.7*l.ewmaRate
-	}
-	l.rateMu.Unlock()
-	l.samples.Add(1)
-}
-
-func (l *stripeLeg) rate() float64 {
-	l.rateMu.Lock()
-	r := l.ewmaRate
-	l.rateMu.Unlock()
-	return r
+	backoffRun  atomic.Int32
+	slowRun     atomic.Int32
 }
 
 // SpliceStripePump multiplexes one logical byte stream across multiple raw
@@ -253,9 +235,6 @@ func (p *SpliceStripePump) abort() {
 			if l.conn != nil {
 				l.conn.Close()
 			}
-			if l.pipe != nil {
-				l.pipe.Close()
-			}
 		}
 	})
 }
@@ -369,11 +348,15 @@ func (p *SpliceStripePump) runAppReader() {
 				spliced = true
 			}
 		} else {
-			bufPtr = copyBufferPool.Get().(*[]byte)
+			bufPtr = stripeBufPool.Get().(*[]byte)
 			buf := *bufPtr
-			n, err = p.app.Read(buf)
+			maxRead := len(buf) - stripeHdrLen
+			if p.chunkCap > 0 && p.chunkCap < maxRead {
+				maxRead = p.chunkCap
+			}
+			n, err = p.app.Read(buf[stripeHdrLen : stripeHdrLen+maxRead])
 			if n == 0 && err != nil {
-				copyBufferPool.Put(bufPtr)
+				stripeBufPool.Put(bufPtr)
 				bufPtr = nil
 			}
 		}
@@ -385,12 +368,12 @@ func (p *SpliceStripePump) runAppReader() {
 			case l.jobCh <- stripeJob{seq: seq, n: n, spliced: spliced, bufPtr: bufPtr}:
 			case <-p.ctx.Done():
 				if bufPtr != nil {
-					copyBufferPool.Put(bufPtr)
+					stripeBufPool.Put(bufPtr)
 				}
 				return
 			}
 		} else if bufPtr != nil {
-			copyBufferPool.Put(bufPtr)
+			stripeBufPool.Put(bufPtr)
 		}
 
 		if err != nil {
@@ -478,13 +461,11 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 			return
 		}
 
-		hdr[0] = stripeFlagData
-		binary.BigEndian.PutUint64(hdr[1:9], job.seq)
-		binary.BigEndian.PutUint32(hdr[9:13], uint32(job.n))
-
-		start := time.Now()
 		var werr error
 		if job.spliced && l.pipe != nil && l.writeTCP != nil {
+			hdr[0] = stripeFlagData
+			binary.BigEndian.PutUint64(hdr[1:9], job.seq)
+			binary.BigEndian.PutUint32(hdr[9:13], uint32(job.n))
 			setTCPCork(l.writeTCP, true)
 			werr = writeFullRaw(l.conn, hdr[:])
 			if werr == nil {
@@ -492,17 +473,12 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 			}
 			setTCPCork(l.writeTCP, false)
 		} else if job.bufPtr != nil {
-			payload := (*job.bufPtr)[:job.n]
-			if l.writeTCP != nil && unwrapTCPConn(l.conn) == l.writeTCP {
-				bufs := net.Buffers{hdr[:], payload}
-				_, werr = bufs.WriteTo(l.writeTCP)
-			} else {
-				werr = writeFullRaw(l.conn, hdr[:])
-				if werr == nil {
-					werr = writeFullRaw(l.conn, payload)
-				}
-			}
-			copyBufferPool.Put(job.bufPtr)
+			buf := *job.bufPtr
+			buf[0] = stripeFlagData
+			binary.BigEndian.PutUint64(buf[1:9], job.seq)
+			binary.BigEndian.PutUint32(buf[9:13], uint32(job.n))
+			werr = writeFullRaw(l.conn, buf[:stripeHdrLen+job.n])
+			stripeBufPool.Put(job.bufPtr)
 		}
 
 		if werr != nil {
@@ -513,7 +489,7 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 			return
 		}
 
-		l.recordRate(job.n, time.Since(start))
+		l.samples.Add(1)
 		if p.cfg.Sniffer && p.cfg.Usage != nil {
 			p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(job.n))
 		}
@@ -584,15 +560,17 @@ func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
 		}
 
 		if length > 0 {
-			dst := p.app
+			var n int64
+			var err error
 			if p.appWrtTCP != nil {
-				dst = p.appWrtTCP
+				if srcTCP := unwrapTCPConn(l.conn); srcTCP != nil {
+					n, err = io.CopyN(p.appWrtTCP, srcTCP, int64(length))
+				} else {
+					n, err = copyRawN(p.appWrtTCP, l.conn, int64(length))
+				}
+			} else {
+				n, err = copyRawN(p.app, l.conn, int64(length))
 			}
-			src := l.conn
-			if tc := unwrapTCPConn(l.conn); tc != nil {
-				src = tc
-			}
-			n, err := copyRawN(dst, src, int64(length))
 			if p.cfg.Sniffer && n > 0 && p.cfg.Usage != nil {
 				p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(n))
 			}
@@ -626,6 +604,18 @@ func (p *SpliceStripePump) runMonitor() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	cooldown := 10 * time.Second
+	if p.cfg.MaxConnAge > 0 {
+		if p.cfg.MaxConnAge < 10*time.Second {
+			cooldown = p.cfg.MaxConnAge / 4
+		} else if c := p.cfg.MaxConnAge / 4; c > cooldown {
+			cooldown = c
+			if cooldown > 20*time.Second {
+				cooldown = 20 * time.Second
+			}
+		}
+	}
+
 	var lastRotate time.Time
 	for {
 		select {
@@ -636,34 +626,39 @@ func (p *SpliceStripePump) runMonitor() {
 		case <-ticker.C:
 		}
 
-		if !lastRotate.IsZero() && time.Since(lastRotate) < 2*time.Second {
+		if !lastRotate.IsZero() && time.Since(lastRotate) < cooldown {
 			continue
 		}
 
 		p.legsMu.Lock()
 		var active []*stripeLeg
-		var rates []float64
-		var zeroBackoffSibling bool
 		for _, l := range p.legs {
 			if l.sendRetired.Load() || l.retireReq.Load() || l.dir == network.DirDownload {
 				continue
 			}
 			active = append(active, l)
-			if l.samples.Load() >= 4 {
-				if r := l.rate(); r > 0 {
-					rates = append(rates, r)
+		}
+		p.legsMu.Unlock()
+
+		var deliveryRates []uint64
+		var zeroBackoffSibling bool
+		paths := make(map[uint64]network.TCPPath, len(active))
+		for _, l := range active {
+			if tp, ok := network.TCPPathInfo(l.conn); ok {
+				paths[l.id] = tp
+				if tp.RTT >= 5*time.Millisecond && tp.BytesAcked >= 1<<20 && tp.DeliveryRate > 0 {
+					deliveryRates = append(deliveryRates, tp.DeliveryRate)
 				}
 			}
 			if d, ok := network.TCPDeliveryInfo(l.conn); ok && d.Backoff == 0 {
 				zeroBackoffSibling = true
 			}
 		}
-		p.legsMu.Unlock()
 
-		var medianRate float64
-		if len(rates) >= 2 {
-			sort.Float64s(rates)
-			medianRate = rates[len(rates)/2]
+		var medianDelivery uint64
+		if len(deliveryRates) >= 2 {
+			sort.Slice(deliveryRates, func(i, j int) bool { return deliveryRates[i] < deliveryRates[j] })
+			medianDelivery = deliveryRates[len(deliveryRates)/2]
 		}
 
 		var candidate *stripeLeg
@@ -673,10 +668,14 @@ func (p *SpliceStripePump) runMonitor() {
 				candidate = l
 				break
 			}
-			if len(active) >= 2 && medianRate > 0 && l.samples.Load() >= 4 {
-				if r := l.rate(); r > 0 && r < medianRate*0.25 && !math.IsNaN(r) {
-					candidate = l
-					break
+			if len(active) >= 2 && medianDelivery > 0 {
+				if tp, ok := paths[l.id]; ok && tp.RTT >= 5*time.Millisecond && tp.BytesAcked >= 1<<20 && tp.DeliveryRate > 0 && tp.DeliveryRate < medianDelivery/4 {
+					if l.slowRun.Add(1) >= 2 {
+						candidate = l
+						break
+					}
+				} else {
+					l.slowRun.Store(0)
 				}
 			}
 			if len(active) >= 2 && zeroBackoffSibling {

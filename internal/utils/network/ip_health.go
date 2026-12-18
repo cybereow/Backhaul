@@ -105,3 +105,17 @@ func (t *ipHealthTracker) recordSuccess(ip string) {
 	delete(t.entries, ip)
 	t.mu.Unlock()
 }
+
+// RecordIPFailure records a dial or TLS handshake failure for addr (either a
+// bare IP or host:port) so sibling IPs are preferred while addr cools down.
+func RecordIPFailure(addr string, baseCooldown time.Duration) {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return
+	}
+	defaultIPHealth.recordFailure(ip.String(), baseCooldown, time.Now())
+}

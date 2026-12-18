@@ -1519,12 +1519,12 @@ func (p *PumpSwapper) waitReplayRoom(n int) (ok, interrupted, saturated bool) {
 				// An ACK freed the room just as the timer fired: not a ring that is
 				// too small. The next pass takes the room; no growth.
 			default:
-				if p.replay.ring.firstOffset() > 0 {
-					saturated = true
-				}
 				if p.growReplay() {
 					growTimer.Reset(replayGrowAfter) // and again, if the bigger ring is full too
 				} else {
+					if p.replay.ring.firstOffset() > 0 {
+						saturated = true
+					}
 					grow = nil // nothing more to get: just wait
 				}
 			}

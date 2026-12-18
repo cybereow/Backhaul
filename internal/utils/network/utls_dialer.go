@@ -77,6 +77,10 @@ func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecu
 		defer hcancel()
 	}
 	if err := uConn.HandshakeContext(hctx); err != nil {
+		if ctx.Err() == nil && rawConn.RemoteAddr() != nil {
+			cooldownBase := max(timeout*4, 60*time.Second)
+			RecordIPFailure(rawConn.RemoteAddr().String(), cooldownBase)
+		}
 		rawConn.Close()
 		return nil, fmt.Errorf("utls handshake failed: %w", err)
 	}

@@ -67,3 +67,22 @@ func TestIPHealthExponentialCooldown(t *testing.T) {
 		t.Fatalf("3rd failure cooldown = %v, want 40s", got)
 	}
 }
+
+func TestRecordIPFailureParsesHostPortAndCoolsDown(t *testing.T) {
+	defaultIPHealth.recordSuccess("185.173.129.53")
+	defaultIPHealth.recordSuccess("45.135.241.131")
+	t.Cleanup(func() {
+		defaultIPHealth.recordSuccess("185.173.129.53")
+		defaultIPHealth.recordSuccess("45.135.241.131")
+	})
+
+	RecordIPFailure("185.173.129.53:443", 30*time.Second)
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("185.173.129.53")},
+		{IP: net.ParseIP("45.135.241.131")},
+	}
+	got := defaultIPHealth.orderIPs(ips, time.Now())
+	if len(got) != 1 || got[0].String() != "45.135.241.131" {
+		t.Fatalf("expected healthy sibling 45.135.241.131 after RecordIPFailure, got %v", got)
+	}
+}

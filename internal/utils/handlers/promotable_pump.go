@@ -82,9 +82,10 @@ type PumpSwapper struct {
 	replayShrink func() int
 	replayEnd    func() // nil, or called once when replay is given up (OnReplayEnd)
 
-	holdReleased bool          // HoldReleasedTunnels
-	rawOffload   bool          // EnableRawSpliceOffload
-	rawOffloaded atomic.Bool   // true once either direction switched to unframed raw/splice
+	holdReleased     bool          // HoldReleasedTunnels
+	rawOffload       bool          // EnableRawSpliceOffload
+	rawOffloadMinWin int           // test override; 0 uses rawOffloadMinWindows
+	rawOffloaded     atomic.Bool   // true once either direction switched to unframed raw/splice
 	onRawOffload func()        // invoked once when either direction offloads to raw/splice
 	freezeWake   chan struct{} // FreezeUp nudges an upload pump parked on a full replay ring
 	upDst        net.Conn      // the tunnel the upload pump writes to (guarded by mu); acks go there too
@@ -786,8 +787,9 @@ func readBufFor(dst net.Conn, full []byte) []byte {
 }
 
 const (
-	rawOffloadBytes  = 1 << 20
-	rawOffloadWindow = 500 * time.Millisecond
+	rawOffloadBytes      = 1 << 20
+	rawOffloadWindow     = 500 * time.Millisecond
+	rawOffloadMinWindows = 3
 )
 
 func (p *PumpSwapper) spliceRemainder(dst, src net.Conn, pre []byte, counter *atomic.Uint64, usage *web.Usage, remotePort int, sniffer bool) bool {
@@ -840,6 +842,11 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 	pend := 0        // bytes of buf read from the app but not yet retained or sent
 	var winStart time.Time
 	var winBytes int
+	consecutiveBulkWindows := 0
+	minBulkWindows := p.rawOffloadMinWin
+	if minBulkWindows <= 0 {
+		minBulkWindows = rawOffloadMinWindows
+	}
 
 	for { // one pass per tunnel the flow is carried on
 		var installCh, suspendCh, thawCh chan struct{}
@@ -908,12 +915,20 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 						}
 						if werr == nil && p.rawOffload {
 							now := time.Now()
-							if winStart.IsZero() || now.Sub(winStart) > rawOffloadWindow {
+							if winStart.IsZero() {
+								winStart = now
+							} else if now.Sub(winStart) > rawOffloadWindow {
+								if winBytes >= rawOffloadBytes {
+									consecutiveBulkWindows++
+								} else {
+									consecutiveBulkWindows = 0
+								}
 								winStart = now
 								winBytes = 0
 							}
 							winBytes += n
-							if p.rawOffloaded.Load() || ringSaturated || winBytes >= rawOffloadBytes {
+							sustainedBulk := consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes
+							if p.rawOffloaded.Load() || ringSaturated || sustainedBulk {
 								if hc, ok := dst.(*halfCloseConn); ok {
 									p.mu.Lock()
 									canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded

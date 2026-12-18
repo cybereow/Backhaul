@@ -334,6 +334,7 @@ func TestRawOffloadPropagatesToReverseDirectionAndFiresCallbackOnce(t *testing.T
 	if err := pB.EnableReplay(256 << 10); err != nil {
 		t.Fatal(err)
 	}
+	pA.rawOffloadMinWin = 1
 	pA.EnableRawSpliceOffload()
 	pB.EnableRawSpliceOffload()
 
@@ -525,5 +526,35 @@ func TestReplayRingGrowthDoesNotPrematurelyOffload(t *testing.T) {
 	}
 	if pA.RawOffloaded() {
 		t.Fatal("flow offloaded prematurely while replay ring was still able to grow")
+	}
+}
+
+func TestTransientBurstDoesNotPrematurelyOffload(t *testing.T) {
+	ctx, _ := testCtx(t)
+	a0, b0 := tunnelPair(t, true)
+	ua, appA := tcpConnPair(t)
+	ub, appB := tcpConnPair(t)
+
+	pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+	pB := NewPromotablePump(ctx, false, appB, b0, testLogger(), testUsage(t), 0, false)
+	if err := pA.EnableReplay(4 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := pB.EnableReplay(4 << 20); err != nil {
+		t.Fatal(err)
+	}
+	pA.EnableRawSpliceOffload()
+	pB.EnableRawSpliceOffload()
+	pA.Start()
+	pB.Start()
+
+	// Single 2 MiB burst within one 500ms window must NOT disable replay/rotation.
+	burst := genPayload(2 << 20)
+	go ua.Write(burst)
+	if got := readExact(t, ub, len(burst)); !bytes.Equal(got, burst) {
+		t.Fatal("burst payload differs")
+	}
+	if pA.RawOffloaded() || pB.RawOffloaded() {
+		t.Fatalf("transient 2 MiB burst offloaded prematurely: A=%v B=%v", pA.RawOffloaded(), pB.RawOffloaded())
 	}
 }

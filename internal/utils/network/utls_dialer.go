@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -32,26 +33,54 @@ func (c *healthTrackingConn) Close() error {
 // edge IP rotation.
 var sessionCache = utls.NewLRUClientSessionCache(128)
 
+type clientHelloFragmentConn struct {
+	net.Conn
+	done atomic.Bool
+}
+
+func (c *clientHelloFragmentConn) UnderlyingConn() net.Conn { return c.Conn }
+func (c *clientHelloFragmentConn) NetConn() net.Conn        { return c.Conn }
+
+func (c *clientHelloFragmentConn) Write(p []byte) (int, error) {
+	// Fragment only the initial TLS Handshake record (0x16 0x03 ...) to split the
+	// ClientHello SNI across small TCP segments for DPI resistance.
+	if c.done.CompareAndSwap(false, true) && len(p) > 5 && p[0] == 0x16 && p[1] == 0x03 {
+		total := 0
+		chunk := min(len(p), 5)
+		n, err := c.Conn.Write(p[:chunk])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		for off := chunk; off < len(p); {
+			step := min(len(p)-off, 40)
+			n, err := c.Conn.Write(p[off : off+step])
+			total += n
+			if err != nil {
+				return total, err
+			}
+			off += step
+		}
+		return total, nil
+	}
+	return c.Conn.Write(p)
+}
+
 // UtlsDialTLS dials a TCP connection (with the same tuning knobs as TcpDialer)
 // and performs the TLS handshake using uTLS with a Chrome ClientHello, so the
 // outbound TLS fingerprint (JA3/JA4) blends in with real browser traffic
 // instead of standing out as Go's crypto/tls default, which is a known DPI
 // signal distinct from the CDN's usual traffic.
 func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecureSkipVerify bool, nextProtos []string, timeout time.Duration, keepAlive time.Duration, nodelay bool, SO_RCVBUF int, SO_SNDBUF int, mss int) (net.Conn, error) {
+	return UtlsDialTLSOpts(ctx, dialAddr, serverName, insecureSkipVerify, nextProtos, timeout, keepAlive, nodelay, SO_RCVBUF, SO_SNDBUF, mss, false)
+}
+
+// UtlsDialTLSOpts is UtlsDialTLS with optional ClientHello fragmentation for
+// paths with SNI-inspecting DPI.
+func UtlsDialTLSOpts(ctx context.Context, dialAddr string, serverName string, insecureSkipVerify bool, nextProtos []string, timeout time.Duration, keepAlive time.Duration, nodelay bool, SO_RCVBUF int, SO_SNDBUF int, mss int, fragmentHello bool) (net.Conn, error) {
 	_, port, dialer, candidates, err := prepareDialCandidates(ctx, dialAddr, "", timeout, keepAlive, SO_RCVBUF, SO_SNDBUF, mss)
 	if err != nil {
 		return nil, err
-	}
-
-	// Build the Chrome preset spec once and constrain ALPN to nextProtos.
-	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
-	if err != nil {
-		return nil, fmt.Errorf("utls spec generation failed: %w", err)
-	}
-	for _, ext := range spec.Extensions {
-		if alpn, ok := ext.(*utls.ALPNExtension); ok {
-			alpn.AlpnProtocols = nextProtos
-		}
 	}
 
 	var lastErr error
@@ -89,20 +118,43 @@ func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecu
 			continue
 		}
 
+		// Build a fresh Chrome spec per attempt so per-handshake extension state
+		// (including UtlsPreSharedKeyExtension) is never shared across dials.
+		spec, specErr := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
+		if specErr != nil {
+			if cancel != nil {
+				cancel()
+			}
+			tcpConn.Close()
+			return nil, fmt.Errorf("utls spec generation failed: %w", specErr)
+		}
+		hasPSK := false
+		for _, ext := range spec.Extensions {
+			if alpn, ok := ext.(*utls.ALPNExtension); ok {
+				alpn.AlpnProtocols = nextProtos
+			}
+			if _, ok := ext.(utls.PreSharedKeyExtension); ok {
+				hasPSK = true
+			}
+		}
+		if !hasPSK {
+			spec.Extensions = append(spec.Extensions, &utls.UtlsPreSharedKeyExtension{OmitEmptyPsk: true})
+		}
+
 		uConfig := &utls.Config{
-			ServerName:         serverName,
-			InsecureSkipVerify: insecureSkipVerify,
-			NextProtos:         nextProtos,
-			ClientSessionCache: sessionCache,
-			// HelloChrome_Auto's canned spec doesn't carry a PSK/session-ticket
-			// extension, so uTLS has nowhere to place resumption data even
-			// though ClientSessionCache is set. Without this, uTLS panics
-			// instead of just falling back to a full handshake - resumption
-			// still kicks in on specs that do carry the extension.
+			ServerName:                         serverName,
+			InsecureSkipVerify:                 insecureSkipVerify,
+			NextProtos:                         nextProtos,
+			ClientSessionCache:                 sessionCache,
+			OmitEmptyPsk:                       true,
 			PreferSkipResumptionOnNilExtension: true,
 		}
 
-		uConn := utls.UClient(tcpConn, uConfig, utls.HelloCustom)
+		var transportConn net.Conn = tcpConn
+		if fragmentHello {
+			transportConn = &clientHelloFragmentConn{Conn: tcpConn}
+		}
+		uConn := utls.UClient(transportConn, uConfig, utls.HelloCustom)
 		if err := uConn.ApplyPreset(&spec); err != nil {
 			if cancel != nil {
 				cancel()

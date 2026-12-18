@@ -534,7 +534,7 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			f.sw.ClearBulkTrigger()
 		} else {
 			s.moves.Add(1)
-			s.logger.Debugf("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
+			s.logger.Infof("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
 		}
 		return
 	}
@@ -615,7 +615,7 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			f.sw.ClearBulkTrigger()
 		} else {
 			s.moves.Add(1)
-			s.logger.Debugf("raw flow %016x promoted to split-direction zero-copy legs", f.id)
+			s.logger.Infof("raw flow %016x promoted to split-direction zero-copy legs", f.id)
 		}
 	}
 }

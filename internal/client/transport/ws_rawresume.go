@@ -429,7 +429,7 @@ func (c *WsTransport) handleRawSpliceStripeAttach(ctx context.Context, leg *hand
 	}
 	c.rawActiveStripes[flowID] = pump
 	c.rawSwapMu.Unlock()
-	c.logger.Debugf("raw flow %016x promoted to %d-leg zero-copy splice stripe", flowID, len(ordered))
+	c.logger.Infof("raw flow %016x promoted to %d-leg zero-copy splice stripe", flowID, len(ordered))
 }
 
 func (c *WsTransport) handleRawSpliceAddLegAttach(leg *handlers.DetachedRawConn, flowID uint64, reject func(byte, string)) {
@@ -568,5 +568,5 @@ func (c *WsTransport) handleRawSplitDirAttach(ctx context.Context, leg *handlers
 		c.logger.Warnf("promoting raw flow %016x to split-direction failed: %v", flowID, err)
 		return
 	}
-	c.logger.Debugf("raw flow %016x promoted to split-direction zero-copy legs", flowID)
+	c.logger.Infof("raw flow %016x promoted to split-direction zero-copy legs", flowID)
 }

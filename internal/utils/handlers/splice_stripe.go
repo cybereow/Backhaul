@@ -241,6 +241,7 @@ func (p *SpliceStripePump) abort() {
 
 func (p *SpliceStripePump) startLegWorkers(l *stripeLeg) {
 	if l.dir != network.DirDownload {
+		network.ClampContainerSocket(l.conn, 0, p.chunkCap)
 		if p.appReadTCP != nil && l.writeTCP != nil {
 			if pipe, err := newSplicePipe(p.chunkCap); err == nil {
 				l.pipe = pipe

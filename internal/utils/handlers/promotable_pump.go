@@ -1122,6 +1122,14 @@ func (p *PumpSwapper) pumpTunnelToApp(usage *web.Usage, remotePort int, sniffer 
 	src := p.cur
 	p.mu.Unlock()
 
+	var winStart time.Time
+	var winBytes int
+	consecutiveBulkWindows := 0
+	minBulkWindows := p.rawOffloadMinWin
+	if minBulkWindows <= 0 {
+		minBulkWindows = rawOffloadMinWindows
+	}
+
 dl:
 	for { // one pass per tunnel the flow is carried on
 		// src -> app. Before Install there is no limit (the peer can never have
@@ -1177,6 +1185,30 @@ dl:
 					return
 				}
 				p.noteDelivered()
+				if p.rawOffload && !p.rawOffloaded.Load() {
+					if fnPtr := p.onBulkTrigger.Load(); fnPtr != nil && *fnPtr != nil {
+						now := time.Now()
+						if winStart.IsZero() {
+							winStart = now
+						} else if now.Sub(winStart) > rawOffloadWindow {
+							if winBytes >= rawOffloadBytes {
+								consecutiveBulkWindows++
+							} else {
+								consecutiveBulkWindows = 0
+							}
+							winStart = now
+							winBytes = 0
+						}
+						winBytes += n
+						if consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes {
+							if (*fnPtr)() {
+								consecutiveBulkWindows = 0
+								winBytes = 0
+								winStart = now
+							}
+						}
+					}
+				}
 			}
 			if err == nil {
 				continue

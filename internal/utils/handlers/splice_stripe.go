@@ -84,7 +84,9 @@ type SpliceStripePump struct {
 	cfg      SpliceStripeConfig
 	chunkCap int
 
-	readyLegs chan *stripeLeg
+	readyMu   sync.Mutex
+	readyCond *sync.Cond
+	ready     []*stripeLeg
 
 	legsMu    sync.Mutex
 	legs      []*stripeLeg
@@ -116,12 +118,12 @@ type SpliceStripePump struct {
 func NewSpliceStripePump(cfg SpliceStripeConfig, initialLegs []SpliceStripeLegSpec) *SpliceStripePump {
 	chunkCap := dynamicPipeCapacity(cfg.ChunkCap)
 	p := &SpliceStripePump{
-		cfg:       cfg,
-		chunkCap:  chunkCap,
-		readyLegs: make(chan *stripeLeg, 64),
-		sendDone:  make(chan struct{}),
-		done:      make(chan struct{}),
+		cfg:      cfg,
+		chunkCap: chunkCap,
+		sendDone: make(chan struct{}),
+		done:     make(chan struct{}),
 	}
+	p.readyCond = sync.NewCond(&p.readyMu)
 	p.rxCond = sync.NewCond(&p.rxMu)
 	for _, spec := range initialLegs {
 		if spec.Conn != nil {
@@ -225,6 +227,10 @@ func (p *SpliceStripePump) abort() {
 		p.rxCond.Broadcast()
 		p.rxMu.Unlock()
 
+		p.readyMu.Lock()
+		p.readyCond.Broadcast()
+		p.readyMu.Unlock()
+
 		if p.app != nil {
 			p.app.Close()
 		}
@@ -241,7 +247,6 @@ func (p *SpliceStripePump) abort() {
 
 func (p *SpliceStripePump) startLegWorkers(l *stripeLeg) {
 	if l.dir != network.DirDownload {
-		network.ClampContainerSocket(l.conn, 0, p.chunkCap)
 		if p.appReadTCP != nil && l.writeTCP != nil {
 			if pipe, err := newSplicePipe(p.chunkCap); err == nil {
 				l.pipe = pipe
@@ -306,16 +311,31 @@ func (p *SpliceStripePump) RunDirect(ctx context.Context, app net.Conn) {
 	p.abort()
 }
 
+func (p *SpliceStripePump) pushReady(l *stripeLeg) {
+	p.readyMu.Lock()
+	p.ready = append(p.ready, l)
+	p.readyCond.Signal()
+	p.readyMu.Unlock()
+}
+
 func (p *SpliceStripePump) runAppReader() {
 	defer p.wg.Done()
 	var nextSeq uint64
 
-	popReady := func() (*stripeLeg, bool) {
+	popReady := func(forEOF bool) (*stripeLeg, bool) {
+		p.readyMu.Lock()
 		for {
-			select {
-			case <-p.ctx.Done():
+			for len(p.ready) == 0 && !p.aborted.Load() && p.ctx.Err() == nil {
+				p.readyCond.Wait()
+			}
+			if p.aborted.Load() || p.ctx.Err() != nil {
+				p.readyMu.Unlock()
 				return nil, false
-			case l := <-p.readyLegs:
+			}
+
+			// Retire any marked leg while at least one sibling send leg remains.
+			kept := p.ready[:0]
+			for _, l := range p.ready {
 				if l == nil {
 					continue
 				}
@@ -323,17 +343,79 @@ func (p *SpliceStripePump) runAppReader() {
 					select {
 					case l.jobCh <- stripeJob{retire: true}:
 					case <-p.ctx.Done():
+						p.readyMu.Unlock()
 						return nil, false
 					}
 					continue
 				}
-				return l, true
+				kept = append(kept, l)
 			}
+			p.ready = kept
+			if len(p.ready) == 0 {
+				continue
+			}
+
+			// Pick the ready leg with the lowest kernel backlog/cwnd ratio.
+			bestIdx := 0
+			var bestScore float64
+			var bestTP network.TCPPath
+			var bestCwnd uint64
+			bestOK := false
+			for i, l := range p.ready {
+				tp, ok := network.TCPPathInfo(l.conn)
+				var score float64
+				var cwndBytes uint64
+				if ok {
+					cwndBytes = uint64(tp.Cwnd) * uint64(tp.MSS)
+					if cwndBytes < uint64(p.chunkCap) {
+						cwndBytes = uint64(p.chunkCap)
+					}
+					backlog := uint64(tp.NotSent) + uint64(tp.Unacked)*uint64(tp.MSS)
+					score = float64(backlog) / float64(cwndBytes)
+				}
+				if i == 0 || score < bestScore || (score == bestScore && ok && bestOK && tp.RTT < bestTP.RTT) {
+					bestIdx = i
+					bestScore = score
+					bestTP = tp
+					bestCwnd = cwndBytes
+					bestOK = ok
+				}
+			}
+
+			// On WAN hops (RTT >= 5ms), if even the lightest ready leg already has
+			// a full cwnd of unsent bytes queued in the kernel, wait a fraction of
+			// its live RTT before enqueueing another chunk so we saturate BDP
+			// without building multi-megabyte send-queue bufferbloat.
+			if !forEOF && bestOK && bestTP.RTT >= 5*time.Millisecond && uint64(bestTP.NotSent) >= bestCwnd {
+				waitStep := bestTP.RTT / 4
+				if waitStep < time.Millisecond {
+					waitStep = time.Millisecond
+				} else if waitStep > 15*time.Millisecond {
+					waitStep = 15 * time.Millisecond
+				}
+				p.readyMu.Unlock()
+				timer := time.NewTimer(waitStep)
+				select {
+				case <-timer.C:
+				case <-p.ctx.Done():
+					timer.Stop()
+					return nil, false
+				}
+				p.readyMu.Lock()
+				continue
+			}
+
+			chosen := p.ready[bestIdx]
+			copy(p.ready[bestIdx:], p.ready[bestIdx+1:])
+			p.ready[len(p.ready)-1] = nil
+			p.ready = p.ready[:len(p.ready)-1]
+			p.readyMu.Unlock()
+			return chosen, true
 		}
 	}
 
 	for {
-		l, ok := popReady()
+		l, ok := popReady(false)
 		if !ok {
 			return
 		}
@@ -379,7 +461,7 @@ func (p *SpliceStripePump) runAppReader() {
 
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				eofLeg, ok := popReady()
+				eofLeg, ok := popReady(true)
 				if !ok {
 					return
 				}
@@ -427,13 +509,14 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 		}
 
 		select {
-		case p.readyLegs <- l:
 		case <-p.sendDone:
 			p.sendRetireFrame(l)
 			return
 		case <-p.ctx.Done():
 			return
+		default:
 		}
+		p.pushReady(l)
 
 		var job stripeJob
 		select {

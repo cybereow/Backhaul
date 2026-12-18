@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -556,5 +557,54 @@ func TestTransientBurstDoesNotPrematurelyOffload(t *testing.T) {
 	}
 	if pA.RawOffloaded() || pB.RawOffloaded() {
 		t.Fatalf("transient 2 MiB burst offloaded prematurely: A=%v B=%v", pA.RawOffloaded(), pB.RawOffloaded())
+	}
+}
+
+func TestDownloadSustainedBulkTriggersPromotion(t *testing.T) {
+	ctx, _ := testCtx(t)
+	a0, b0 := tunnelPair(t, true)
+	ua, appA := tcpConnPair(t)
+	ub, appB := tcpConnPair(t)
+
+	pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+	pB := NewPromotablePump(ctx, false, appB, b0, testLogger(), testUsage(t), 0, false)
+	if err := pA.EnableReplay(4 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := pB.EnableReplay(4 << 20); err != nil {
+		t.Fatal(err)
+	}
+	pA.EnableRawSpliceOffload()
+	triggered := make(chan struct{}, 1)
+	pA.OnBulkTrigger(func() bool {
+		select {
+		case triggered <- struct{}{}:
+		default:
+		}
+		return true
+	})
+	pA.Start()
+	pB.Start()
+
+	// Send ONLY in the download direction (ub -> pB -> tunnel -> pA -> ua);
+	// ua sends zero bytes. pA must still detect sustained bulk download.
+	const winBytes = 1280 << 10
+	chunk := genPayload(winBytes)
+	go func() {
+		for w := 0; w < 4; w++ {
+			if _, err := ub.Write(chunk); err != nil {
+				return
+			}
+			time.Sleep(520 * time.Millisecond)
+		}
+	}()
+	go func() {
+		_, _ = io.Copy(io.Discard, ua)
+	}()
+
+	select {
+	case <-triggered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("expected download-only sustained bulk flow to fire OnBulkTrigger on receiver")
 	}
 }

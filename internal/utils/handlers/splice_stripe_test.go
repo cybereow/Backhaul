@@ -639,3 +639,153 @@ func TestSpliceStripeMinECTDynamicChunkIntegrity(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSpliceStripeOOODrainPreventsStall(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	// Two raw legs: we drive pumpB directly from test senders so we can pause
+	// seq=0 while seq=1..4 arrive out of order and prove leg 1 drains without
+	// blocking on rxCond.Wait().
+	a0, b0 := stripeTCPPair(t)
+	a1, b1 := stripeTCPPair(t)
+
+	now := time.Now()
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{
+		{Conn: b0, Born: now, Dir: network.DirAny},
+		{Conn: b1, Born: now, Dir: network.DirAny},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	// Build 5 chunks (seq 0..4), 64 KiB each.
+	const chunkSz = 64 << 10
+	chunks := make([][]byte, 5)
+	var expected []byte
+	for i := range chunks {
+		chunks[i] = make([]byte, chunkSz)
+		_, _ = rand.Read(chunks[i])
+		expected = append(expected, chunks[i]...)
+	}
+	wantSum := sha256.Sum256(expected)
+
+	writeFrame := func(c net.Conn, flags byte, seq uint64, payload []byte) error {
+		var hdr [stripeHdrLen]byte
+		hdr[0] = flags
+		hdr[1] = byte(seq >> 56)
+		hdr[2] = byte(seq >> 48)
+		hdr[3] = byte(seq >> 40)
+		hdr[4] = byte(seq >> 32)
+		hdr[5] = byte(seq >> 24)
+		hdr[6] = byte(seq >> 16)
+		hdr[7] = byte(seq >> 8)
+		hdr[8] = byte(seq)
+		l := uint32(len(payload))
+		hdr[9] = byte(l >> 24)
+		hdr[10] = byte(l >> 16)
+		hdr[11] = byte(l >> 8)
+		hdr[12] = byte(l)
+		if err := writeFullRaw(c, hdr[:]); err != nil {
+			return err
+		}
+		return writeFullRaw(c, payload)
+	}
+
+	// Send seq 1..4 on leg 1 BEFORE seq 0 is sent on leg 0.
+	for seq := uint64(1); seq <= 4; seq++ {
+		if err := writeFrame(a1, stripeFlagData, seq, chunks[seq]); err != nil {
+			t.Fatalf("writeFrame seq=%d: %v", seq, err)
+		}
+	}
+	if err := writeFrame(a1, stripeFlagEOF, 5, nil); err != nil {
+		t.Fatalf("writeFrame EOF: %v", err)
+	}
+
+	// Wait briefly and verify pumpB drained all 4 out-of-order chunks into its
+	// bounded OOO buffer without stalling waiting for seq 0.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		pB.rxMu.Lock()
+		oooLen := len(pB.ooo)
+		pB.rxMu.Unlock()
+		if oooLen == 5 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pB.rxMu.Lock()
+	oooLen := len(pB.ooo)
+	pB.rxMu.Unlock()
+	if oooLen != 5 {
+		t.Fatalf("expected 5 out-of-order frames drained (seq 1..4 + EOF), got %d", oooLen)
+	}
+
+	// Now deliver seq 0 on leg 0 and verify full in-order delivery & SHA-256.
+	if err := writeFrame(a0, stripeFlagData, 0, chunks[0]); err != nil {
+		t.Fatalf("writeFrame seq=0: %v", err)
+	}
+	_ = appBSide.CloseWrite()
+	_ = appASide.Close()
+
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatalf("ooo flush sha256 mismatch (got %d bytes, want %d)", len(got), len(expected))
+	}
+	_ = pumpAApp.Close()
+	_ = a0.Close()
+	_ = a1.Close()
+	wg.Wait()
+}
+
+func TestSpliceStripeAdaptiveSendLimit(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	legsA := make([]SpliceStripeLegSpec, 4)
+	legsB := make([]SpliceStripeLegSpec, 4)
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		a, b := stripeTCPPair(t)
+		legsA[i] = SpliceStripeLegSpec{Conn: a, Born: now, Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: b, Born: now, Dir: network.DirAny}
+	}
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 128 << 10}, legsA)
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 128 << 10}, legsB)
+	pA.activeSendLimit.Store(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	const size = 6 << 20
+	payload := make([]byte, size)
+	_, _ = rand.Read(payload)
+	wantSum := sha256.Sum256(payload)
+
+	go func() {
+		_, _ = appASide.Write(payload)
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatalf("adaptive send limit sha256 mismatch (got %d bytes)", len(got))
+	}
+	wg.Wait()
+}

@@ -56,7 +56,8 @@ type WsTransport struct {
 	// connection. They are independent of the control channel, so they are what
 	// a missing control channel must not tear down.
 	activeFlows   int32
-	bulkFlows     atomic.Int32
+	bulkFlows        atomic.Int32
+	activeStripeLegs atomic.Int32
 	fallbackProxy http.Handler
 	// rawOKAt / rawBadAt are the times (UnixNano) of the last probe that showed
 	// raw flows get through, and of the last that showed they do not; rawCaps is
@@ -236,6 +237,7 @@ func (s *WsTransport) Restart() {
 	s.config.TunnelStatus = ""
 	atomic.StoreInt32(&s.activeFlows, 0)
 	s.bulkFlows.Store(0)
+	s.activeStripeLegs.Store(0)
 	s.memWatchStarted.Store(false)
 	s.framedFallbackWarned.Store(false)
 

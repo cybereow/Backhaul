@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/musix/backhaul/internal/utils/proclimits"
 	"github.com/musix/backhaul/internal/web"
 	"github.com/sirupsen/logrus"
 )
@@ -36,13 +37,20 @@ const (
 
 // SpliceStripeConfig configures a SpliceStripePump.
 type SpliceStripeConfig struct {
-	ChunkCap   int
-	MaxConnAge time.Duration
-	RequestLeg func(ctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error)
-	Usage      *web.Usage
-	RemotePort int
-	Sniffer    bool
-	Logger     *logrus.Logger
+	ChunkCap        int
+	MaxConnAge      time.Duration
+	BaselineSendBps uint64
+	RequestLeg      func(ctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error)
+	Usage           *web.Usage
+	RemotePort      int
+	Sniffer         bool
+	Logger          *logrus.Logger
+}
+
+type oooEntry struct {
+	data   []byte
+	bufPtr *[]byte
+	eof    bool
 }
 
 // SpliceStripeLegSpec describes one initial leg handed to NewSpliceStripePump.
@@ -102,8 +110,16 @@ type SpliceStripePump struct {
 	rxMu           sync.Mutex
 	rxCond         *sync.Cond
 	nextDeliverSeq uint64
+	delivering     bool
+	ooo            map[uint64]oooEntry
+	oooBytes       int64
+	reorderBudget  int64
 	rxEOF          bool
 	rxAborted      bool
+
+	sendBytes       atomic.Uint64
+	inFlightSend    atomic.Int32
+	activeSendLimit atomic.Int32
 
 	app        net.Conn
 	appReadTCP *net.TCPConn
@@ -122,14 +138,32 @@ type SpliceStripePump struct {
 	peerReplacing   atomic.Bool
 }
 
+func dynamicReorderBudget(chunkCap int) int64 {
+	if mem := proclimits.Read().Memory; mem > 0 {
+		budget := mem / 32
+		capHi := max(int64(chunkCap)*8, int64(4<<20))
+		if budget > capHi {
+			budget = capHi
+		}
+		floor := max(int64(chunkCap)*2, int64(1<<20))
+		if budget < floor {
+			budget = floor
+		}
+		return budget
+	}
+	return max(int64(chunkCap)*16, int64(8<<20))
+}
+
 // NewSpliceStripePump creates a SpliceStripePump over initialLegs.
 func NewSpliceStripePump(cfg SpliceStripeConfig, initialLegs []SpliceStripeLegSpec) *SpliceStripePump {
 	chunkCap := dynamicPipeCapacity(cfg.ChunkCap)
 	p := &SpliceStripePump{
-		cfg:      cfg,
-		chunkCap: chunkCap,
-		sendDone: make(chan struct{}),
-		done:     make(chan struct{}),
+		cfg:           cfg,
+		chunkCap:      chunkCap,
+		ooo:           make(map[uint64]oooEntry),
+		reorderBudget: dynamicReorderBudget(chunkCap),
+		sendDone:      make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 	p.readyCond = sync.NewCond(&p.readyMu)
 	p.rxCond = sync.NewCond(&p.rxMu)
@@ -327,6 +361,15 @@ func (p *SpliceStripePump) RunDirect(ctx context.Context, app net.Conn) {
 	go p.runMonitor()
 
 	p.wg.Wait()
+	p.rxMu.Lock()
+	for seq, e := range p.ooo {
+		if e.bufPtr != nil {
+			stripeBufPool.Put(e.bufPtr)
+		}
+		delete(p.ooo, seq)
+	}
+	p.oooBytes = 0
+	p.rxMu.Unlock()
 	if p.cfg.Logger != nil {
 		p.cfg.Logger.Debugf("splice stripe RunDirect finished (aborted=%v, rxEOF=%v)", p.aborted.Load(), p.rxEOF)
 	}
@@ -349,7 +392,7 @@ func (p *SpliceStripePump) runAppReader() {
 	popReady := func(forEOF bool) (*stripeLeg, int, bool) {
 		p.readyMu.Lock()
 		for {
-			for len(p.ready) == 0 && !p.aborted.Load() && p.ctx.Err() == nil {
+			for (len(p.ready) == 0 || (!forEOF && p.activeSendLimit.Load() > 0 && p.inFlightSend.Load() >= p.activeSendLimit.Load())) && !p.aborted.Load() && p.ctx.Err() == nil {
 				p.readyCond.Wait()
 			}
 			if p.aborted.Load() || p.ctx.Err() != nil {
@@ -418,6 +461,7 @@ func (p *SpliceStripePump) runAppReader() {
 			var bestCwnd uint64
 			bestChunk := p.chunkCap
 			bestOK := false
+			preferSingleHot := p.activeSendLimit.Load() == 1
 			for i, l := range p.ready {
 				m := metas[i]
 				legChunk := p.chunkCap
@@ -464,7 +508,8 @@ func (p *SpliceStripePump) runAppReader() {
 						cwndBytes = c
 					}
 				}
-				if i == 0 || ectNs < bestECT || (ectNs == bestECT && m.wan && bestOK && bestTP.RTT >= 5*time.Millisecond && m.tp.RTT < bestTP.RTT) {
+				tieBreakHot := preferSingleHot && ectNs == bestECT && !m.wan && l.id < p.ready[bestIdx].id
+				if i == 0 || ectNs < bestECT || tieBreakHot || (ectNs == bestECT && m.wan && bestOK && bestTP.RTT >= 5*time.Millisecond && m.tp.RTT < bestTP.RTT) {
 					bestIdx = i
 					bestECT = ectNs
 					bestTP = m.tp
@@ -501,6 +546,9 @@ func (p *SpliceStripePump) runAppReader() {
 			copy(p.ready[bestIdx:], p.ready[bestIdx+1:])
 			p.ready[len(p.ready)-1] = nil
 			p.ready = p.ready[:len(p.ready)-1]
+			if !forEOF {
+				p.inFlightSend.Add(1)
+			}
 			p.readyMu.Unlock()
 			return chosen, bestChunk, true
 		}
@@ -542,13 +590,23 @@ func (p *SpliceStripePump) runAppReader() {
 			select {
 			case l.jobCh <- stripeJob{seq: seq, n: n, spliced: spliced, bufPtr: bufPtr}:
 			case <-p.ctx.Done():
+				p.inFlightSend.Add(-1)
+				p.readyMu.Lock()
+				p.readyCond.Signal()
+				p.readyMu.Unlock()
 				if bufPtr != nil {
 					stripeBufPool.Put(bufPtr)
 				}
 				return
 			}
-		} else if bufPtr != nil {
-			stripeBufPool.Put(bufPtr)
+		} else {
+			p.inFlightSend.Add(-1)
+			p.readyMu.Lock()
+			p.readyCond.Signal()
+			p.readyMu.Unlock()
+			if bufPtr != nil {
+				stripeBufPool.Put(bufPtr)
+			}
 		}
 
 		if err != nil {
@@ -689,6 +747,10 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 		}
 
 		if werr != nil {
+			p.inFlightSend.Add(-1)
+			p.readyMu.Lock()
+			p.readyCond.Signal()
+			p.readyMu.Unlock()
 			if p.cfg.Logger != nil {
 				p.cfg.Logger.Debugf("splice stripe sendLeg %d write err: %v", l.id, werr)
 			}
@@ -696,6 +758,8 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 			return
 		}
 
+		p.sendBytes.Add(uint64(job.n))
+		p.inFlightSend.Add(-1)
 		l.samples.Add(1)
 		if p.cfg.Sniffer && p.cfg.Usage != nil {
 			p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(job.n))
@@ -748,62 +812,179 @@ func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
 			return
 		}
 
-		p.rxMu.Lock()
-		for !p.rxAborted && !p.rxEOF && p.nextDeliverSeq != seq {
-			p.rxCond.Wait()
-		}
-		if p.rxAborted || p.rxEOF {
-			p.rxMu.Unlock()
-			return
-		}
-		p.rxMu.Unlock()
-
-		if flags == stripeFlagEOF {
-			closeWrite(p.app)
-			p.rxMu.Lock()
-			p.rxEOF = true
-			p.nextDeliverSeq++
-			p.rxCond.Broadcast()
-			p.rxMu.Unlock()
-			return
-		}
-
-		if flags != stripeFlagData {
+		if flags != stripeFlagData && flags != stripeFlagEOF {
 			p.abort()
 			return
 		}
 
-		if length > 0 {
-			var n int64
-			var err error
-			if p.appWrtTCP != nil {
-				if srcTCP := unwrapTCPConn(l.conn); srcTCP != nil {
-					n, err = io.CopyN(p.appWrtTCP, srcTCP, int64(length))
-				} else {
-					n, err = copyRawN(p.appWrtTCP, l.conn, int64(length))
-				}
-			} else {
-				n, err = copyRawN(p.app, l.conn, int64(length))
-			}
-			if p.cfg.Sniffer && n > 0 && p.cfg.Usage != nil {
-				p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(n))
-			}
-			if n > 0 {
-				l.recvBytes.Add(uint64(n))
-			}
-			if err != nil {
-				if p.cfg.Logger != nil {
-					p.cfg.Logger.Debugf("splice stripe recvLeg %d payload copy err (len=%d): %v", l.id, length, err)
-				}
-				p.abort()
-				return
-			}
-		}
-
 		p.rxMu.Lock()
-		p.nextDeliverSeq++
+		for !p.rxAborted && !p.rxEOF {
+			if p.nextDeliverSeq == seq && !p.delivering {
+				// Fast in-order path: zero-copy straight to p.app.
+				p.delivering = true
+				p.rxMu.Unlock()
+				if flags == stripeFlagEOF {
+					closeWrite(p.app)
+					p.rxMu.Lock()
+					p.rxEOF = true
+					p.nextDeliverSeq++
+					p.delivering = false
+					p.rxCond.Broadcast()
+					p.rxMu.Unlock()
+					return
+				}
+				if length > 0 {
+					var n int64
+					var err error
+					if p.appWrtTCP != nil {
+						if srcTCP := unwrapTCPConn(l.conn); srcTCP != nil {
+							n, err = io.CopyN(p.appWrtTCP, srcTCP, int64(length))
+						} else {
+							n, err = copyRawN(p.appWrtTCP, l.conn, int64(length))
+						}
+					} else {
+						n, err = copyRawN(p.app, l.conn, int64(length))
+					}
+					if p.cfg.Sniffer && n > 0 && p.cfg.Usage != nil {
+						p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(n))
+					}
+					if n > 0 {
+						l.recvBytes.Add(uint64(n))
+					}
+					if err != nil {
+						if p.cfg.Logger != nil {
+							p.cfg.Logger.Debugf("splice stripe recvLeg %d payload copy err (len=%d): %v", l.id, length, err)
+						}
+						p.abort()
+						p.rxMu.Lock()
+						p.delivering = false
+						p.rxCond.Broadcast()
+						p.rxMu.Unlock()
+						return
+					}
+				}
+				p.rxMu.Lock()
+				p.nextDeliverSeq++
+				p.flushOOOLocked()
+				p.delivering = false
+				p.rxCond.Broadcast()
+				p.rxMu.Unlock()
+				goto nextFrame
+			}
+
+			// Out-of-order bounded non-blocking drain: keep reading fast legs so
+			// upstream reverse proxies do not hit TCP Zero Window waiting on a slower sibling.
+			if seq > p.nextDeliverSeq && (flags == stripeFlagEOF || p.oooBytes+int64(length) <= p.reorderBudget) {
+				p.oooBytes += int64(length)
+				p.rxMu.Unlock()
+				if !p.drainOOOChunk(l, flags, seq, length) {
+					return
+				}
+				if flags == stripeFlagEOF {
+					return
+				}
+				goto nextFrame
+			}
+
+			p.rxCond.Wait()
+		}
+		p.rxMu.Unlock()
+		return
+	nextFrame:
+	}
+}
+
+func (p *SpliceStripePump) drainOOOChunk(l *stripeLeg, flags byte, seq uint64, length uint32) bool {
+	var data []byte
+	var bufPtr *[]byte
+	if flags == stripeFlagData && length > 0 {
+		bp := stripeBufPool.Get().(*[]byte)
+		if int(length) <= len(*bp) {
+			bufPtr = bp
+			data = (*bp)[:length]
+		} else {
+			stripeBufPool.Put(bp)
+			data = make([]byte, length)
+		}
+		if _, err := io.ReadFull(l.conn, data); err != nil {
+			if bufPtr != nil {
+				stripeBufPool.Put(bufPtr)
+			}
+			p.rxMu.Lock()
+			p.oooBytes -= int64(length)
+			p.rxCond.Broadcast()
+			p.rxMu.Unlock()
+			if p.cfg.Logger != nil {
+				p.cfg.Logger.Debugf("splice stripe recvLeg %d ooo read err (len=%d): %v", l.id, length, err)
+			}
+			p.abort()
+			return false
+		}
+		if p.cfg.Sniffer && p.cfg.Usage != nil {
+			p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(length))
+		}
+		l.recvBytes.Add(uint64(length))
+	}
+
+	p.rxMu.Lock()
+	if p.rxAborted || p.rxEOF {
+		if bufPtr != nil {
+			stripeBufPool.Put(bufPtr)
+		}
+		p.oooBytes -= int64(length)
 		p.rxCond.Broadcast()
 		p.rxMu.Unlock()
+		return false
+	}
+	p.ooo[seq] = oooEntry{
+		data:   data,
+		bufPtr: bufPtr,
+		eof:    flags == stripeFlagEOF,
+	}
+	if !p.delivering {
+		if _, ready := p.ooo[p.nextDeliverSeq]; ready {
+			p.delivering = true
+			p.flushOOOLocked()
+			p.delivering = false
+		}
+	}
+	p.rxCond.Broadcast()
+	p.rxMu.Unlock()
+	return true
+}
+
+// flushOOOLocked delivers consecutive buffered out-of-order entries starting at
+// p.nextDeliverSeq. Caller must hold p.rxMu and own p.delivering == true.
+func (p *SpliceStripePump) flushOOOLocked() {
+	for !p.rxAborted && !p.rxEOF {
+		entry, ok := p.ooo[p.nextDeliverSeq]
+		if !ok {
+			return
+		}
+		delete(p.ooo, p.nextDeliverSeq)
+		p.oooBytes -= int64(len(entry.data))
+		p.rxMu.Unlock()
+		if entry.eof {
+			closeWrite(p.app)
+			p.rxMu.Lock()
+			p.rxEOF = true
+			p.nextDeliverSeq++
+			return
+		}
+		var werr error
+		if len(entry.data) > 0 {
+			werr = writeFullRaw(p.app, entry.data)
+		}
+		if entry.bufPtr != nil {
+			stripeBufPool.Put(entry.bufPtr)
+		}
+		if werr != nil {
+			p.abort()
+			p.rxMu.Lock()
+			return
+		}
+		p.rxMu.Lock()
+		p.nextDeliverSeq++
 	}
 }
 
@@ -875,6 +1056,8 @@ func (p *SpliceStripePump) runMonitor() {
 	const degradedCooldown = 5 * time.Second
 
 	var lastRotate time.Time
+	var prevSendBytes uint64
+	var degradedSendTicks int
 	prevRecv := make(map[uint64]uint64)
 	for {
 		select {
@@ -897,6 +1080,44 @@ func (p *SpliceStripePump) runMonitor() {
 			}
 		}
 		p.legsMu.Unlock()
+
+		// Signal-driven adaptive send concurrency: if striping across multiple
+		// legs sustains less throughput than the pre-promotion 1-leg baseline,
+		// halve active send concurrency down to 1 leg automatically.
+		curSend := p.sendBytes.Load()
+		deltaSend := uint64(0)
+		if curSend >= prevSendBytes {
+			deltaSend = curSend - prevSendBytes
+		}
+		prevSendBytes = curSend
+		if p.cfg.BaselineSendBps >= 5<<20 && deltaSend >= 1<<20 && len(activeSend) >= 2 {
+			curBps := deltaSend * uint64(time.Second) / uint64(interval)
+			if curBps < p.cfg.BaselineSendBps*3/4 {
+				degradedSendTicks++
+				if degradedSendTicks >= 2 {
+					curLim := int(p.activeSendLimit.Load())
+					if curLim == 0 {
+						curLim = len(activeSend)
+					}
+					if curLim > 1 {
+						newLim := curLim / 2
+						if newLim < 1 {
+							newLim = 1
+						}
+						p.activeSendLimit.Store(int32(newLim))
+						p.readyMu.Lock()
+						p.readyCond.Broadcast()
+						p.readyMu.Unlock()
+						if p.cfg.Logger != nil {
+							p.cfg.Logger.Infof("splice stripe adapting send concurrency to %d leg(s) (cur=%d MB/s < 1-leg baseline=%d MB/s)", newLim, curBps>>20, p.cfg.BaselineSendBps>>20)
+						}
+					}
+					degradedSendTicks = 0
+				}
+			} else {
+				degradedSendTicks = 0
+			}
+		}
 
 		var maxDelivery uint64
 		var zeroBackoffSibling bool

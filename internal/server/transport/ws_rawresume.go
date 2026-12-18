@@ -44,7 +44,8 @@ type rawResumableFlow struct {
 	epoch   uint64
 	curDead <-chan struct{}
 
-	bulkTried atomic.Bool
+	bulkTried          atomic.Bool
+	stripeLegsClaimed  atomic.Int32
 }
 
 func (f *rawResumableFlow) setTunnel(born time.Time, dead <-chan struct{}) {
@@ -134,6 +135,11 @@ func (s *WsTransport) runRawResumableFlow(
 			return true
 		})
 	}
+	defer func() {
+		if n := f.stripeLegsClaimed.Swap(0); n > 0 {
+			s.activeStripeLegs.Add(-n)
+		}
+	}()
 	idHex := formatRawFlowID(flowID)
 	s.flows.Store(idHex, f)
 	defer s.flows.Delete(idHex)
@@ -406,7 +412,23 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 	}
 
 	if s.config.RawStripe >= 2 {
+		maxTotalLegs := int32(s.config.RawStripe * 2)
+		used := s.activeStripeLegs.Load()
+		if used >= maxTotalLegs {
+			f.sw.ClearBulkTrigger()
+			return
+		}
 		nTarget := s.config.RawStripe
+		if used >= int32(s.config.RawStripe) {
+			nTarget = max(2, s.config.RawStripe/2)
+		}
+		if rem := int(maxTotalLegs - used); nTarget > rem {
+			nTarget = rem
+		}
+		if nTarget < 2 {
+			f.sw.ClearBulkTrigger()
+			return
+		}
 		if nTarget > 15 {
 			nTarget = 15
 		}
@@ -492,13 +514,15 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 		}
 		s.clampActiveFlowSockets(f.userConn)
 
+		upBaseline, _ := f.sw.BaselineRates()
 		err := f.sw.Promote(ctx, legs, func() (net.Conn, error) {
 			pump := handlers.NewSpliceStripePump(handlers.SpliceStripeConfig{
-				MaxConnAge: s.config.MaxConnAge,
-				Usage:      s.usageMonitor,
-				RemotePort: remotePort,
-				Sniffer:    s.config.Sniffer,
-				Logger:     s.logger,
+				MaxConnAge:      s.config.MaxConnAge,
+				BaselineSendBps: upBaseline,
+				Usage:           s.usageMonitor,
+				RemotePort:      remotePort,
+				Sniffer:         s.config.Sniffer,
+				Logger:          s.logger,
 				RequestLeg: func(rctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
 					tc, err := s.claimRawTunnelWithGen(rctx, g, 2*time.Second)
 					if err != nil {
@@ -535,6 +559,8 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			}
 			f.sw.ClearBulkTrigger()
 		} else {
+			f.stripeLegsClaimed.Store(int32(len(claimed)))
+			s.activeStripeLegs.Add(int32(len(claimed)))
 			s.moves.Add(1)
 			s.logger.Infof("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
 		}

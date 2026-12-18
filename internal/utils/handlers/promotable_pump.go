@@ -86,6 +86,8 @@ type PumpSwapper struct {
 	rawOffload       bool          // EnableRawSpliceOffload
 	rawOffloadMinWin int           // test override; 0 uses rawOffloadMinWindows
 	rawOffloaded     atomic.Bool   // true once either direction switched to unframed raw/splice
+	baselineUpBps    atomic.Uint64 // max observed single-leg upload bytes/sec before offload
+	baselineDlBps    atomic.Uint64 // max observed single-leg download bytes/sec before offload
 	onRawOffload     func()        // invoked once when either direction offloads to raw/splice
 	onBulkTrigger    atomic.Pointer[func() bool]
 	freezeWake       chan struct{} // FreezeUp nudges an upload pump parked on a full replay ring
@@ -148,6 +150,12 @@ func (p *PumpSwapper) UpBytes() uint64 { return p.upBytes.Load() }
 // DlBytes is the number of payload bytes delivered to the app since the start of
 // the flow.
 func (p *PumpSwapper) DlBytes() uint64 { return p.dlBytes.Load() }
+
+// BaselineRates returns the peak observed single-leg upload and download
+// throughput (bytes/sec) before promotion/offload.
+func (p *PumpSwapper) BaselineRates() (upBps, dlBps uint64) {
+	return p.baselineUpBps.Load(), p.baselineDlBps.Load()
+}
 
 // Swaps is the number of swaps that have fully completed.
 func (p *PumpSwapper) Swaps() uint64 {
@@ -949,7 +957,16 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 							now := time.Now()
 							if winStart.IsZero() {
 								winStart = now
-							} else if now.Sub(winStart) > rawOffloadWindow {
+							} else if el := now.Sub(winStart); el > rawOffloadWindow {
+								if el > 0 && winBytes > 0 {
+									rate := uint64(winBytes) * uint64(time.Second) / uint64(el)
+									for {
+										cur := p.baselineUpBps.Load()
+										if rate <= cur || p.baselineUpBps.CompareAndSwap(cur, rate) {
+											break
+										}
+									}
+								}
 								if winBytes >= rawOffloadBytes {
 									consecutiveBulkWindows++
 								} else {
@@ -1201,7 +1218,16 @@ dl:
 						now := time.Now()
 						if winStart.IsZero() {
 							winStart = now
-						} else if now.Sub(winStart) > rawOffloadWindow {
+						} else if el := now.Sub(winStart); el > rawOffloadWindow {
+							if el > 0 && winBytes > 0 {
+								rate := uint64(winBytes) * uint64(time.Second) / uint64(el)
+								for {
+									cur := p.baselineDlBps.Load()
+									if rate <= cur || p.baselineDlBps.CompareAndSwap(cur, rate) {
+										break
+									}
+								}
+							}
 							if winBytes >= rawOffloadBytes {
 								consecutiveBulkWindows++
 							} else {

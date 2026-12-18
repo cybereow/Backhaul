@@ -397,11 +397,13 @@ func (c *WsTransport) handleRawSpliceStripeAttach(ctx context.Context, leg *hand
 	}
 
 	var pump *handlers.SpliceStripePump
+	upBaseline, _ := swapper.BaselineRates()
 	err = swapper.PromoteFrozen(ctx, own, ordered, func() (net.Conn, error) {
 		pump = handlers.NewSpliceStripePump(handlers.SpliceStripeConfig{
-			Usage:   c.usageMonitor,
-			Sniffer: c.config.Sniffer,
-			Logger:  c.logger,
+			BaselineSendBps: upBaseline,
+			Usage:           c.usageMonitor,
+			Sniffer:         c.config.Sniffer,
+			Logger:          c.logger,
 		}, specs)
 		return handlers.AsDirectPumpConn(pump), nil
 	})

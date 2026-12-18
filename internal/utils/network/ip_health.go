@@ -12,6 +12,8 @@ import (
 type ipHealthEntry struct {
 	failures      int
 	cooldownUntil time.Time
+	dialFailEWMA  float64
+	dialSamples   int
 	lossEWMA      float64
 	rttEWMA       float64
 	jitterEWMA    float64
@@ -103,6 +105,13 @@ func (t *ipHealthTracker) recordFailure(ip string, baseCooldown time.Duration, n
 		t.entries[ip] = e
 	}
 	e.failures++
+	if e.dialSamples == 0 {
+		e.dialFailEWMA = 1.0
+	} else {
+		e.dialFailEWMA = tcpHealthAlpha*1.0 + (1-tcpHealthAlpha)*e.dialFailEWMA
+	}
+	e.dialSamples++
+	e.lastSample = now
 	shift := e.failures - 1
 	if shift > 4 {
 		shift = 4
@@ -113,11 +122,14 @@ func (t *ipHealthTracker) recordFailure(ip string, baseCooldown time.Duration, n
 func (t *ipHealthTracker) recordSuccess(ip string) {
 	t.mu.Lock()
 	if e := t.entries[ip]; e != nil {
-		if e.samples == 0 {
+		e.failures = 0
+		e.cooldownUntil = time.Time{}
+		if e.dialSamples > 0 {
+			e.dialFailEWMA = (1 - tcpHealthAlpha) * e.dialFailEWMA
+			e.dialSamples++
+		}
+		if e.samples == 0 && e.dialFailEWMA < 0.01 {
 			delete(t.entries, ip)
-		} else {
-			e.failures = 0
-			e.cooldownUntil = time.Time{}
 		}
 	}
 	t.mu.Unlock()
@@ -127,9 +139,9 @@ const (
 	tcpHealthAlpha          = 0.3
 	tcpHealthMinSegs        = 32
 	tcpHealthLossHalfLife   = 120.0 // seconds
-	tcpHealthLossSpreadMin  = 0.02  // 2% packet loss difference triggers preference
+	tcpHealthLossSpreadMin  = 0.02  // 2% combined loss+dial-fail difference triggers preference
 	tcpHealthLatRatioMin    = 1.5   // 50% effective latency difference triggers preference
-	tcpHealthExploreModulus = 8
+	tcpHealthExploreModulus = 4
 )
 
 func (t *ipHealthTracker) recordTCPPath(ip string, p TCPPath, now time.Time) {
@@ -163,17 +175,18 @@ func (t *ipHealthTracker) recordTCPPath(ip string, p TCPPath, now time.Time) {
 	e.lastSample = now
 }
 
-func (e *ipHealthEntry) effectiveMetrics(now time.Time) (loss, lat float64) {
-	if e == nil || e.samples == 0 {
+func (e *ipHealthEntry) effectiveMetrics(now time.Time) (score, lat float64) {
+	if e == nil || (e.samples == 0 && e.dialSamples == 0) {
 		return 0, 0
 	}
 	elapsed := now.Sub(e.lastSample).Seconds()
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	loss = e.lossEWMA * math.Pow(0.5, elapsed/tcpHealthLossHalfLife)
+	decay := math.Pow(0.5, elapsed/tcpHealthLossHalfLife)
+	score = (e.lossEWMA + e.dialFailEWMA) * decay
 	lat = e.rttEWMA + 2*e.jitterEWMA
-	return loss, lat
+	return score, lat
 }
 
 func (t *ipHealthTracker) preferHealthyOrder(healthy []net.IPAddr, now time.Time, seq uint64) bool {

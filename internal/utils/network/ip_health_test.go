@@ -125,7 +125,7 @@ func TestIPHealthPrefersLowerLossIPAndStillExplores(t *testing.T) {
 			exploredOther++
 		}
 	}
-	if preferredFirst < 13 {
+	if preferredFirst < 11 {
 		t.Fatalf("expected low-loss IP 45.135.241.131 to be preferred most of the time, got %d/16", preferredFirst)
 	}
 	if exploredOther == 0 {
@@ -161,5 +161,31 @@ func TestIPHealthLossDecaysOverTime(t *testing.T) {
 	first1 := tr.orderIPs(ips, later)
 	if first0[0].String() == first1[0].String() {
 		t.Fatalf("expected round-robin to resume after loss decay, both picked %s", first0[0].String())
+	}
+}
+
+func TestIPHealthPenalizesDialFailRate(t *testing.T) {
+	tr := newIPHealthTracker()
+	now := time.Now()
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("45.135.241.131")},
+		{IP: net.ParseIP("185.173.129.53")},
+	}
+
+	// Simulate .131 dropping 2 TLS handshakes then recovering, while .53 succeeds cleanly.
+	tr.recordFailure("45.135.241.131", 5*time.Second, now)
+	tr.recordFailure("45.135.241.131", 5*time.Second, now)
+	tr.recordSuccess("45.135.241.131")
+	tr.recordSuccess("185.173.129.53")
+
+	preferredClean := 0
+	for i := 0; i < 8; i++ {
+		got := tr.orderIPs(ips, now.Add(time.Minute))
+		if got[0].String() == "185.173.129.53" {
+			preferredClean++
+		}
+	}
+	if preferredClean < 5 {
+		t.Fatalf("expected clean-handshake IP 185.173.129.53 to be preferred after .131 dial failures, got %d/8", preferredClean)
 	}
 }

@@ -38,39 +38,14 @@ var sessionCache = utls.NewLRUClientSessionCache(128)
 // instead of standing out as Go's crypto/tls default, which is a known DPI
 // signal distinct from the CDN's usual traffic.
 func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecureSkipVerify bool, nextProtos []string, timeout time.Duration, keepAlive time.Duration, nodelay bool, SO_RCVBUF int, SO_SNDBUF int, mss int) (net.Conn, error) {
-	rawConn, err := TcpDialer(ctx, dialAddr, "", timeout, keepAlive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, mss)
+	_, port, dialer, candidates, err := prepareDialCandidates(ctx, dialAddr, "", timeout, keepAlive, SO_RCVBUF, SO_SNDBUF, mss)
 	if err != nil {
 		return nil, err
 	}
 
-	uConfig := &utls.Config{
-		ServerName:         serverName,
-		InsecureSkipVerify: insecureSkipVerify,
-		NextProtos:         nextProtos,
-		ClientSessionCache: sessionCache,
-		// HelloChrome_Auto's canned spec doesn't carry a PSK/session-ticket
-		// extension, so uTLS has nowhere to place resumption data even
-		// though ClientSessionCache is set. Without this, uTLS panics
-		// instead of just falling back to a full handshake - resumption
-		// still kicks in on specs that do carry the extension.
-		PreferSkipResumptionOnNilExtension: true,
-	}
-
-	// The Chrome preset's canned spec carries its own hardcoded ALPN
-	// extension (real Chrome always offers ["h2", "http/1.1"]), which
-	// overrides Config.NextProtos when the preset is applied as-is. wss/
-	// wssmux ride gobwas/ws, which only understands HTTP/1.1 - if
-	// the server picks "h2" off that hardcoded list, gobwas's plain
-	// HTTP/1.1 Upgrade request lands on an HTTP/2 connection and fails.
-	// Building the spec explicitly and overwriting its ALPN extension
-	// keeps every other part of the Chrome fingerprint intact while
-	// constraining negotiation to what the caller actually asked for. (This is
-	// also what real Chrome does for a WebSocket: its ClientHello on a WebSocket
-	// connection offers only http/1.1 - checked against Chromium 141 - so the
-	// override is not a deviation from the browser for this use.)
+	// Build the Chrome preset spec once and constrain ALPN to nextProtos.
 	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
 	if err != nil {
-		rawConn.Close()
 		return nil, fmt.Errorf("utls spec generation failed: %w", err)
 	}
 	for _, ext := range spec.Extensions {
@@ -79,25 +54,75 @@ func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecu
 		}
 	}
 
-	uConn := utls.UClient(rawConn, uConfig, utls.HelloCustom)
-	if err := uConn.ApplyPreset(&spec); err != nil {
-		rawConn.Close()
-		return nil, fmt.Errorf("utls preset application failed: %w", err)
-	}
-	hctx := ctx
-	var hcancel context.CancelFunc
-	if timeout > 0 {
-		hctx, hcancel = context.WithTimeout(ctx, timeout)
-		defer hcancel()
-	}
-	if err := uConn.HandshakeContext(hctx); err != nil {
-		if ctx.Err() == nil && rawConn.RemoteAddr() != nil {
-			cooldownBase := max(timeout*4, 60*time.Second)
-			RecordIPFailure(rawConn.RemoteAddr().String(), cooldownBase)
+	var lastErr error
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		rawConn.Close()
-		return nil, fmt.Errorf("utls handshake failed: %w", err)
-	}
+		tryCtx := ctx
+		var cancel context.CancelFunc
+		if len(candidates) > 1 && timeout > 0 {
+			perTry := min(timeout/time.Duration(len(candidates)), 3*time.Second)
+			if perTry < 2*time.Second {
+				perTry = min(timeout, 2*time.Second)
+			}
+			tryCtx, cancel = context.WithTimeout(ctx, perTry)
+		}
 
-	return &healthTrackingConn{Conn: uConn}, nil
+		rawConn, dialErr := dialer.DialContext(tryCtx, "tcp", net.JoinHostPort(cand.String(), port))
+		if dialErr != nil {
+			if cancel != nil {
+				cancel()
+			}
+			if ctx.Err() == nil && len(candidates) > 1 {
+				defaultIPHealth.recordFailure(cand.String(), max(timeout, 15*time.Second), time.Now())
+			}
+			lastErr = dialErr
+			continue
+		}
+		tcpConn, finishErr := finishTCPConn(rawConn, nodelay)
+		if finishErr != nil {
+			if cancel != nil {
+				cancel()
+			}
+			lastErr = finishErr
+			continue
+		}
+
+		uConfig := &utls.Config{
+			ServerName:         serverName,
+			InsecureSkipVerify: insecureSkipVerify,
+			NextProtos:         nextProtos,
+			ClientSessionCache: sessionCache,
+			// HelloChrome_Auto's canned spec doesn't carry a PSK/session-ticket
+			// extension, so uTLS has nowhere to place resumption data even
+			// though ClientSessionCache is set. Without this, uTLS panics
+			// instead of just falling back to a full handshake - resumption
+			// still kicks in on specs that do carry the extension.
+			PreferSkipResumptionOnNilExtension: true,
+		}
+
+		uConn := utls.UClient(tcpConn, uConfig, utls.HelloCustom)
+		if err := uConn.ApplyPreset(&spec); err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			tcpConn.Close()
+			return nil, fmt.Errorf("utls preset application failed: %w", err)
+		}
+		hsErr := uConn.HandshakeContext(tryCtx)
+		if cancel != nil {
+			cancel()
+		}
+		if hsErr == nil {
+			defaultIPHealth.recordSuccess(cand.String())
+			return &healthTrackingConn{Conn: uConn}, nil
+		}
+		if ctx.Err() == nil {
+			defaultIPHealth.recordFailure(cand.String(), max(timeout, 15*time.Second), time.Now())
+		}
+		tcpConn.Close()
+		lastErr = fmt.Errorf("utls handshake failed: %w", hsErr)
+	}
+	return nil, lastErr
 }

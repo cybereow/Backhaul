@@ -4,10 +4,24 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
+
+type healthTrackingConn struct {
+	net.Conn
+	closeOnce sync.Once
+}
+
+func (c *healthTrackingConn) UnderlyingConn() net.Conn { return c.Conn }
+func (c *healthTrackingConn) NetConn() net.Conn        { return c.Conn }
+
+func (c *healthTrackingConn) Close() error {
+	c.closeOnce.Do(func() { RecordConnTCPHealth(c.Conn) })
+	return c.Conn.Close()
+}
 
 // sessionCache is shared across every uTLS dial in the process so that
 // reconnects and pool connections can resume a prior TLS session instead of
@@ -85,5 +99,5 @@ func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecu
 		return nil, fmt.Errorf("utls handshake failed: %w", err)
 	}
 
-	return uConn, nil
+	return &healthTrackingConn{Conn: uConn}, nil
 }

@@ -221,6 +221,9 @@ func (c *WebSocketConn) Close() error {
 	c.pongClosed = true
 	c.pongQueue = nil
 	c.pongMu.Unlock()
+	if c.state == ws.StateClientSide {
+		RecordConnTCPHealth(c.Conn)
+	}
 	return c.Conn.Close()
 }
 

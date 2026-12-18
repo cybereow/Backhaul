@@ -58,6 +58,12 @@ func dynamicPipeCapacity(requested int) int {
 	return capBytes
 }
 
+// DynamicStripeChunkCap returns the dynamically derived default chunk/pipe
+// capacity for splice stripe legs on this host.
+func DynamicStripeChunkCap() int {
+	return dynamicPipeCapacity(0)
+}
+
 func newSplicePipe(requestedCap int) (*splicePipe, error) {
 	var fds [2]int
 	if err := unix.Pipe2(fds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {

@@ -17,6 +17,11 @@ func newSplicePipe(int) (*splicePipe, error) {
 
 func (p *splicePipe) Capacity() int { return 0 }
 
+// DynamicStripeChunkCap returns the default chunk capacity on non-Linux hosts.
+func DynamicStripeChunkCap() int {
+	return dynamicPipeCapacity(0)
+}
+
 func dynamicPipeCapacity(requested int) int {
 	if requested > 0 {
 		return requested

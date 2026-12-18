@@ -488,8 +488,9 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 		for i, c := range claimed {
 			legs[i] = c.leg
 			specs[i] = handlers.SpliceStripeLegSpec{Conn: c.leg, Born: c.tc.born, Dir: network.DirAny}
-			s.clampActiveFlowSockets(c.raw, f.userConn)
+			s.clampStripeFlowSockets(c.raw)
 		}
+		s.clampActiveFlowSockets(f.userConn)
 
 		err := f.sw.Promote(ctx, legs, func() (net.Conn, error) {
 			pump := handlers.NewSpliceStripePump(handlers.SpliceStripeConfig{
@@ -521,7 +522,8 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 						return nil, time.Time{}, errAttachRefused
 					}
 					_ = leg.SetDeadline(time.Time{})
-					s.clampActiveFlowSockets(raw, f.userConn)
+					s.clampStripeFlowSockets(raw)
+					s.clampActiveFlowSockets(f.userConn)
 					return leg, tc.born, nil
 				},
 			}, specs)

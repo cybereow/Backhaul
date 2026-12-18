@@ -191,19 +191,6 @@ func (c *WsTransport) handleRawAttach(g *wsGeneration, tunnelConn *network.WebSo
 		return
 	}
 
-	if mode == utils.AttachSpliceStripe {
-		c.handleRawSpliceStripeAttach(ctx, leg, flowID, flags, swapper, pending, reject)
-		return
-	}
-	if mode == utils.AttachSpliceAddLeg {
-		c.handleRawSpliceAddLegAttach(leg, flowID, reject)
-		return
-	}
-	if mode == utils.AttachSplitDir {
-		c.handleRawSplitDirAttach(ctx, leg, flowID, flags, swapper, pending, reject)
-		return
-	}
-
 	switch {
 	case mode != utils.AttachDrained || flags != 0:
 		reject(utils.AttachRejectUnsupported, fmt.Sprintf("mode %d flags %d", mode, flags))

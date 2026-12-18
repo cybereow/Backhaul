@@ -656,6 +656,31 @@ func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
 	}
 }
 
+func (s *WsTransport) clampStripeFlowSockets(conns ...net.Conn) {
+	rcvClamp, sendLowat, used := s.computeSocketBudget(false)
+	if rcvClamp <= 0 && sendLowat <= 0 {
+		return
+	}
+	stripeBuf := max(proclimits.SocketBufferCap()/2, 4*handlers.DynamicStripeChunkCap())
+	if rcvClamp > 0 && stripeBuf > rcvClamp {
+		stripeBuf = rcvClamp
+	}
+	for _, c := range conns {
+		if c == nil {
+			continue
+		}
+		if s.memLimit > 0 && used <= s.memLimit/2 {
+			if rtt, applied := network.ClampLowRTTContainerSocket(c, stripeBuf, 10*time.Millisecond); applied {
+				if s.lowRTTLogged.CompareAndSwap(false, true) {
+					s.logger.Infof("container low-RTT stripe path detected (rtt=%v): bounding per-leg SO_RCVBUF/SO_SNDBUF to %d KB", rtt, stripeBuf>>10)
+				}
+				continue
+			}
+		}
+		s.clampContainerConn(c, rcvClamp, sendLowat, used)
+	}
+}
+
 func (s *WsTransport) tunnelListener() {
 	// This listener is a worker of g, started after Restart republished the
 	// channels, so it reads them once here.

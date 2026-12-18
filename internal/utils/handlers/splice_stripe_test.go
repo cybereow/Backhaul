@@ -474,3 +474,168 @@ func TestSpliceStripeOverTLS(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSpliceStripePeerRequestLegReplacesSlowLeg(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	a1, b1 := stripeTCPPair(t)
+	a2, b2 := stripeTCPPair(t)
+	a3, b3 := stripeTCPPair(t)
+	a4, b4 := stripeTCPPair(t)
+
+	now := time.Now()
+	var reqCount atomic.Int32
+	var pB *SpliceStripePump
+	pA := NewSpliceStripePump(SpliceStripeConfig{
+		ChunkCap: 128 << 10,
+		RequestLeg: func(ctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
+			n := reqCount.Add(1)
+			if n == 1 {
+				if err := pB.AddLeg(b3, time.Now(), dir); err != nil {
+					return nil, time.Time{}, err
+				}
+				return a3, time.Now(), nil
+			}
+			if n == 2 {
+				if err := pB.AddLeg(b4, time.Now(), dir); err != nil {
+					return nil, time.Time{}, err
+				}
+				return a4, time.Now(), nil
+			}
+			return nil, time.Time{}, io.EOF
+		},
+	}, []SpliceStripeLegSpec{
+		{Conn: a1, Born: now, Dir: network.DirAny},
+		{Conn: a2, Born: now, Dir: network.DirAny},
+	})
+	pB = NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 128 << 10}, []SpliceStripeLegSpec{
+		{Conn: b1, Born: now, Dir: network.DirAny},
+		{Conn: b2, Born: now, Dir: network.DirAny},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	const total = 6 << 20
+	payloadUp := make([]byte, total)
+	payloadDown := make([]byte, total)
+	_, _ = rand.Read(payloadUp)
+	_, _ = rand.Read(payloadDown)
+	sumUp := sha256.Sum256(payloadUp)
+	sumDown := sha256.Sum256(payloadDown)
+
+	// Trigger client-initiated replacement (seq=1) for leg 1 while streaming,
+	// wait past server peer-replace cooldown, then trigger receiver-initiated
+	// replacement (seq=0) retiring server's send leg 2.
+	go func() {
+		_, _ = appASide.Write(payloadUp[:total/3])
+		pB.legsMu.Lock()
+		leg1 := pB.legs[0]
+		leg2 := pB.legs[1]
+		pB.legsMu.Unlock()
+		leg1.pendingReplace.Store(true)
+		leg2.ctrlCh <- 1
+		deadline := time.Now().Add(5 * time.Second)
+		for reqCount.Load() < 1 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(3200 * time.Millisecond)
+		_, _ = appASide.Write(payloadUp[total/3 : 2*total/3])
+		leg2.ctrlCh <- 0
+		deadline = time.Now().Add(5 * time.Second)
+		for reqCount.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		_, _ = appASide.Write(payloadUp[2*total/3:])
+		_ = appASide.CloseWrite()
+	}()
+	go func() {
+		_, _ = appBSide.Write(payloadDown)
+		deadline := time.Now().Add(10 * time.Second)
+		for reqCount.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = appBSide.CloseWrite()
+	}()
+
+	recvUp := make([]byte, total)
+	recvDown := make([]byte, total)
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := io.ReadFull(appBSide, recvUp)
+		errCh <- err
+	}()
+	go func() {
+		_, err := io.ReadFull(appASide, recvDown)
+		errCh <- err
+	}()
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("transfer err: %v", err)
+		}
+	}
+	if sha256.Sum256(recvUp) != sumUp {
+		t.Fatalf("upload sha256 mismatch after peer leg replacements")
+	}
+	if sha256.Sum256(recvDown) != sumDown {
+		t.Fatalf("download sha256 mismatch after peer leg replacements")
+	}
+	if got := reqCount.Load(); got != 2 {
+		t.Fatalf("expected 2 peer-requested legs, got %d", got)
+	}
+	wg.Wait()
+}
+
+func TestSpliceStripeMinECTDynamicChunkIntegrity(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	legsA := make([]SpliceStripeLegSpec, 4)
+	legsB := make([]SpliceStripeLegSpec, 4)
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		a, b := stripeTCPPair(t)
+		legsA[i] = SpliceStripeLegSpec{Conn: a, Born: now, Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: b, Born: now, Dir: network.DirAny}
+	}
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 512 << 10}, legsA)
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 512 << 10}, legsB)
+
+	// Mark leg 0 pendingReplace to verify Min-ECT routes around it without corruption.
+	pA.legs[0].pendingReplace.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	const size = 8 << 20
+	payload := make([]byte, size)
+	_, _ = rand.Read(payload)
+	wantSum := sha256.Sum256(payload)
+
+	go func() {
+		_, _ = appASide.Write(payload)
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatalf("payload sha256 mismatch (got %d bytes)", len(got))
+	}
+	wg.Wait()
+}

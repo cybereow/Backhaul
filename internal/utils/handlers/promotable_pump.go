@@ -818,6 +818,7 @@ func readBufFor(dst net.Conn, full []byte) []byte {
 
 const (
 	rawOffloadBytes      = 1 << 20
+	stripeBulkBytes      = rawOffloadBytes / 4 // ~4.2 Mbps sustained triggers striping even if DPI-throttled
 	rawOffloadWindow     = 500 * time.Millisecond
 	rawOffloadMinWindows = 3
 )
@@ -873,6 +874,7 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 	var winStart time.Time
 	var winBytes int
 	consecutiveBulkWindows := 0
+	bulkConsecWindows := 0
 	minBulkWindows := p.rawOffloadMinWin
 	if minBulkWindows <= 0 {
 		minBulkWindows = rawOffloadMinWindows
@@ -953,14 +955,22 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 								} else {
 									consecutiveBulkWindows = 0
 								}
+								if winBytes >= stripeBulkBytes {
+									bulkConsecWindows++
+								} else {
+									bulkConsecWindows = 0
+								}
 								winStart = now
 								winBytes = 0
 							}
 							winBytes += n
 							sustainedBulk := consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes
-							if sustainedBulk && !p.rawOffloaded.Load() {
+							fastStripeBulk := consecutiveBulkWindows >= min(minBulkWindows, 2)-1 && winBytes >= rawOffloadBytes
+							throttledStripeBulk := bulkConsecWindows >= minBulkWindows-1 && winBytes >= stripeBulkBytes
+							if (fastStripeBulk || throttledStripeBulk) && !p.rawOffloaded.Load() {
 								if fnPtr := p.onBulkTrigger.Load(); fnPtr != nil && *fnPtr != nil && (*fnPtr)() {
 									consecutiveBulkWindows = 0
+									bulkConsecWindows = 0
 									winBytes = 0
 									winStart = now
 									continue
@@ -1125,6 +1135,7 @@ func (p *PumpSwapper) pumpTunnelToApp(usage *web.Usage, remotePort int, sniffer 
 	var winStart time.Time
 	var winBytes int
 	consecutiveBulkWindows := 0
+	bulkConsecWindows := 0
 	minBulkWindows := p.rawOffloadMinWin
 	if minBulkWindows <= 0 {
 		minBulkWindows = rawOffloadMinWindows
@@ -1196,13 +1207,21 @@ dl:
 							} else {
 								consecutiveBulkWindows = 0
 							}
+							if winBytes >= stripeBulkBytes {
+								bulkConsecWindows++
+							} else {
+								bulkConsecWindows = 0
+							}
 							winStart = now
 							winBytes = 0
 						}
 						winBytes += n
-						if consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes {
+						fastStripeBulk := consecutiveBulkWindows >= min(minBulkWindows, 2)-1 && winBytes >= rawOffloadBytes
+						throttledStripeBulk := bulkConsecWindows >= minBulkWindows-1 && winBytes >= stripeBulkBytes
+						if fastStripeBulk || throttledStripeBulk {
 							if (*fnPtr)() {
 								consecutiveBulkWindows = 0
+								bulkConsecWindows = 0
 								winBytes = 0
 								winStart = now
 							}

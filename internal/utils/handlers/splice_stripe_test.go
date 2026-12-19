@@ -789,3 +789,53 @@ func TestSpliceStripeAdaptiveSendLimit(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSpliceStripeAdaptiveSendLimitWithRetire(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	legsA := make([]SpliceStripeLegSpec, 3)
+	legsB := make([]SpliceStripeLegSpec, 3)
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		a, b := stripeTCPPair(t)
+		legsA[i] = SpliceStripeLegSpec{Conn: a, Born: now, Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: b, Born: now, Dir: network.DirAny}
+	}
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 128 << 10}, legsA)
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 128 << 10}, legsB)
+	pA.activeSendLimit.Store(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	const size = 6 << 20
+	payload := make([]byte, size)
+	_, _ = rand.Read(payload)
+	wantSum := sha256.Sum256(payload)
+
+	go func() {
+		_, _ = appASide.Write(payload[:size/3])
+		pA.RetireLeg(1)
+		_, _ = appASide.Write(payload[size/3 : 2*size/3])
+		pA.RetireLeg(2)
+		_, _ = appASide.Write(payload[2*size/3:])
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatalf("adaptive send limit with retire sha256 mismatch (got %d bytes)", len(got))
+	}
+	wg.Wait()
+}

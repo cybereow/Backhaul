@@ -401,6 +401,22 @@ func (s *WsTransport) reopenRawFlow(ctx context.Context, f *rawResumableFlow) er
 	return nil
 }
 
+func (s *WsTransport) reserveStripeLegs(rawStripe int) int {
+	for {
+		used := s.activeStripeLegs.Load()
+		nTarget := rawStripe
+		if used >= int32(rawStripe) {
+			nTarget = max(2, rawStripe/2)
+		}
+		if nTarget > 15 {
+			nTarget = 15
+		}
+		if s.activeStripeLegs.CompareAndSwap(used, used+int32(nTarget)) {
+			return nTarget
+		}
+	}
+}
+
 func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 	if !f.sw.Swappable() {
 		return
@@ -412,26 +428,13 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 	}
 
 	if s.config.RawStripe >= 2 {
-		maxTotalLegs := int32(s.config.RawStripe * 2)
-		used := s.activeStripeLegs.Load()
-		if used >= maxTotalLegs {
-			f.sw.ClearBulkTrigger()
-			return
-		}
-		nTarget := s.config.RawStripe
-		if used >= int32(s.config.RawStripe) {
-			nTarget = max(2, s.config.RawStripe/2)
-		}
-		if rem := int(maxTotalLegs - used); nTarget > rem {
-			nTarget = rem
-		}
-		if nTarget < 2 {
-			f.sw.ClearBulkTrigger()
-			return
-		}
-		if nTarget > 15 {
-			nTarget = 15
-		}
+		nTarget := s.reserveStripeLegs(s.config.RawStripe)
+		reserved := int32(nTarget)
+		defer func() {
+			if reserved > 0 {
+				s.activeStripeLegs.Add(-reserved)
+			}
+		}()
 		type claimedLeg struct {
 			tc  *TunnelChannel
 			leg *handlers.DetachedRawConn
@@ -559,8 +562,11 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			}
 			f.sw.ClearBulkTrigger()
 		} else {
+			if diff := int32(len(claimed)) - reserved; diff != 0 {
+				s.activeStripeLegs.Add(diff)
+			}
+			reserved = 0
 			f.stripeLegsClaimed.Store(int32(len(claimed)))
-			s.activeStripeLegs.Add(int32(len(claimed)))
 			s.moves.Add(1)
 			s.logger.Infof("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
 		}

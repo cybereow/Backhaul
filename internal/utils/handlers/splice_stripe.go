@@ -634,6 +634,9 @@ func (p *SpliceStripePump) runAppReader() {
 func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg) {
 	if l.sendRetired.CompareAndSwap(false, true) {
 		p.sendCount.Add(-1)
+		p.readyMu.Lock()
+		p.readyCond.Broadcast()
+		p.readyMu.Unlock()
 		var hdr [stripeHdrLen]byte
 		hdr[0] = stripeFlagRetire
 		_ = writeFullRaw(l.conn, hdr[:])
@@ -760,6 +763,11 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 
 		p.sendBytes.Add(uint64(job.n))
 		p.inFlightSend.Add(-1)
+		if p.activeSendLimit.Load() > 0 {
+			p.readyMu.Lock()
+			p.readyCond.Signal()
+			p.readyMu.Unlock()
+		}
 		l.samples.Add(1)
 		if p.cfg.Sniffer && p.cfg.Usage != nil {
 			p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(job.n))

@@ -682,34 +682,57 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 		}
 	drained:
 
+		var job stripeJob
+		hasJob := false
 		select {
-		case <-p.sendDone:
-			p.sendRetireFrame(l)
-			return
+		case job = <-l.jobCh:
+			hasJob = true
 		case <-p.ctx.Done():
 			return
 		default:
 		}
-		p.pushReady(l)
-
-		var job stripeJob
-		for {
+		if !hasJob {
 			select {
-			case ctrlSeq := <-l.ctrlCh:
-				if err := p.sendControlFrame(l, ctrlSeq); err != nil {
-					p.abort()
+			case <-p.sendDone:
+				select {
+				case job = <-l.jobCh:
+					hasJob = true
+				default:
+					p.sendRetireFrame(l)
 					return
 				}
-				// Do NOT re-push l into p.ready: it is still waiting for a job.
-				continue
-			case job = <-l.jobCh:
-			case <-p.sendDone:
-				p.sendRetireFrame(l)
-				return
 			case <-p.ctx.Done():
 				return
+			default:
 			}
-			break
+		}
+		if !hasJob {
+			p.pushReady(l)
+
+			for {
+				select {
+				case ctrlSeq := <-l.ctrlCh:
+					if err := p.sendControlFrame(l, ctrlSeq); err != nil {
+						p.abort()
+						return
+					}
+					// Do NOT re-push l into p.ready: it is still waiting for a job.
+					continue
+				case job = <-l.jobCh:
+					hasJob = true
+				case <-p.sendDone:
+					select {
+					case job = <-l.jobCh:
+						hasJob = true
+					default:
+						p.sendRetireFrame(l)
+						return
+					}
+				case <-p.ctx.Done():
+					return
+				}
+				break
+			}
 		}
 
 		if job.retire {

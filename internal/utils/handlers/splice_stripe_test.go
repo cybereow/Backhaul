@@ -839,3 +839,75 @@ func TestSpliceStripeAdaptiveSendLimitWithRetire(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSpliceStripeHalfCloseUploadResponseNoDrop(t *testing.T) {
+	payload := make([]byte, 512<<10)
+	_, _ = rand.Read(payload)
+	wantUpSum := sha256.Sum256(payload)
+	wantResp := []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+	for iter := 0; iter < 40; iter++ {
+		appASide, pumpAApp := stripeTCPPair(t)
+		appBSide, pumpBApp := stripeTCPPair(t)
+
+		legsA := make([]SpliceStripeLegSpec, 4)
+		legsB := make([]SpliceStripeLegSpec, 4)
+		now := time.Now()
+		for i := 0; i < 4; i++ {
+			a, b := stripeTCPPair(t)
+			legsA[i] = SpliceStripeLegSpec{Conn: a, Born: now, Dir: network.DirAny}
+			legsB[i] = SpliceStripeLegSpec{Conn: b, Born: now, Dir: network.DirAny}
+		}
+
+		pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, legsA)
+		pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, legsB)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+		go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+		var serverErr error
+		go func() {
+			defer wg.Done()
+			gotUp, err := io.ReadAll(appBSide)
+			if err != nil {
+				serverErr = err
+				_ = appBSide.Close()
+				return
+			}
+			if sha256.Sum256(gotUp) != wantUpSum {
+				serverErr = io.ErrUnexpectedEOF
+				_ = appBSide.Close()
+				return
+			}
+			if _, err := appBSide.Write(wantResp); err != nil {
+				serverErr = err
+			}
+			_ = appBSide.CloseWrite()
+		}()
+
+		if _, err := appASide.Write(payload); err != nil {
+			cancel()
+			t.Fatalf("iter %d write upload: %v", iter, err)
+		}
+		if err := appASide.CloseWrite(); err != nil {
+			cancel()
+			t.Fatalf("iter %d closewrite upload: %v", iter, err)
+		}
+
+		gotResp, err := io.ReadAll(appASide)
+		cancel()
+		wg.Wait()
+		if err != nil {
+			t.Fatalf("iter %d read response: %v", iter, err)
+		}
+		if serverErr != nil {
+			t.Fatalf("iter %d server err: %v", iter, serverErr)
+		}
+		if string(gotResp) != string(wantResp) {
+			t.Fatalf("iter %d response mismatch: got %q want %q", iter, string(gotResp), string(wantResp))
+		}
+	}
+}

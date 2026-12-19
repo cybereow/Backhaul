@@ -402,11 +402,24 @@ func (s *WsTransport) reopenRawFlow(ctx context.Context, f *rawResumableFlow) er
 }
 
 func (s *WsTransport) reserveStripeLegs(rawStripe int) int {
+	if rawStripe < 2 {
+		return 0
+	}
+	maxTotalLegs := int32(rawStripe * 2)
 	for {
 		used := s.activeStripeLegs.Load()
+		if used >= maxTotalLegs {
+			return 0
+		}
 		nTarget := rawStripe
 		if used >= int32(rawStripe) {
 			nTarget = max(2, rawStripe/2)
+		}
+		if rem := int(maxTotalLegs - used); nTarget > rem {
+			nTarget = rem
+		}
+		if nTarget < 2 {
+			return 0
 		}
 		if nTarget > 15 {
 			nTarget = 15
@@ -428,7 +441,19 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 	}
 
 	if s.config.RawStripe >= 2 {
+		if len(s.tunnelChannel) < 2 {
+			select {
+			case s.reqNewConnChan <- struct{}{}:
+			default:
+			}
+			f.sw.ClearBulkTrigger()
+			return
+		}
 		nTarget := s.reserveStripeLegs(s.config.RawStripe)
+		if nTarget < 2 {
+			f.sw.ClearBulkTrigger()
+			return
+		}
 		reserved := int32(nTarget)
 		defer func() {
 			if reserved > 0 {
@@ -442,6 +467,9 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 		}
 		claimed := make([]claimedLeg, 0, nTarget)
 		for i := 0; i < nTarget; i++ {
+			if len(claimed) >= 2 && len(s.tunnelChannel) <= 1 {
+				break
+			}
 			tc, err := s.claimRawTunnelWithGen(ctx, g, 1500*time.Millisecond)
 			if err != nil {
 				break

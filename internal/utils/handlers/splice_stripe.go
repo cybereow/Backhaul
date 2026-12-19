@@ -37,14 +37,19 @@ const (
 
 // SpliceStripeConfig configures a SpliceStripePump.
 type SpliceStripeConfig struct {
-	ChunkCap        int
-	MaxConnAge      time.Duration
-	BaselineSendBps uint64
-	RequestLeg      func(ctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error)
-	Usage           *web.Usage
-	RemotePort      int
-	Sniffer         bool
-	Logger          *logrus.Logger
+	ChunkCap           int
+	MaxConnAge         time.Duration
+	MonitorInterval    time.Duration
+	BaselineSendBps    uint64
+	MaxLegs            int
+	RequestLeg         func(ctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error)
+	TryReserveExtraLeg func() bool
+	ReleaseExtraLeg    func()
+	OnLegRetired       func()
+	Usage              *web.Usage
+	RemotePort         int
+	Sniffer            bool
+	Logger             *logrus.Logger
 }
 
 type oooEntry struct {
@@ -79,6 +84,7 @@ type stripeLeg struct {
 	jobCh          chan stripeJob
 	ctrlCh         chan uint64
 	retireReq      atomic.Bool
+	heldByReader   atomic.Bool
 	sendRetired    atomic.Bool
 	recvRetired    atomic.Bool
 	pendingReplace atomic.Bool
@@ -403,15 +409,13 @@ func (p *SpliceStripePump) runAppReader() {
 			// Retire any marked leg while at least one sibling send leg remains.
 			kept := p.ready[:0]
 			for _, l := range p.ready {
-				if l == nil {
+				if l == nil || l.sendRetired.Load() {
 					continue
 				}
 				if l.retireReq.Load() && p.sendCount.Load() > 1 {
 					select {
 					case l.jobCh <- stripeJob{retire: true}:
-					case <-p.ctx.Done():
-						p.readyMu.Unlock()
-						return nil, 0, false
+					default:
 					}
 					continue
 				}
@@ -510,7 +514,7 @@ func (p *SpliceStripePump) runAppReader() {
 				}
 				notSentCap := cwndBytes
 				if m.wan && m.tp.BytesAcked >= 256<<10 && m.tp.DeliveryRate > 0 && m.tp.RTT > 0 {
-					bdp := (m.tp.DeliveryRate * uint64(m.tp.RTT)) / uint64(time.Second)
+					bdp := (m.tp.DeliveryRate * uint64(m.tp.RTT/2)) / uint64(time.Second)
 					if floor := uint64(2 * legChunk); bdp < floor {
 						bdp = floor
 					}
@@ -555,6 +559,7 @@ func (p *SpliceStripePump) runAppReader() {
 			copy(p.ready[bestIdx:], p.ready[bestIdx+1:])
 			p.ready[len(p.ready)-1] = nil
 			p.ready = p.ready[:len(p.ready)-1]
+			chosen.heldByReader.Store(true)
 			if !forEOF {
 				p.inFlightSend.Add(1)
 			}
@@ -598,7 +603,9 @@ func (p *SpliceStripePump) runAppReader() {
 			nextSeq++
 			select {
 			case l.jobCh <- stripeJob{seq: seq, n: n, spliced: spliced, bufPtr: bufPtr}:
+				l.heldByReader.Store(false)
 			case <-p.ctx.Done():
+				l.heldByReader.Store(false)
 				p.inFlightSend.Add(-1)
 				p.readyMu.Lock()
 				p.readyCond.Signal()
@@ -609,6 +616,7 @@ func (p *SpliceStripePump) runAppReader() {
 				return
 			}
 		} else {
+			l.heldByReader.Store(false)
 			p.inFlightSend.Add(-1)
 			p.readyMu.Lock()
 			p.readyCond.Signal()
@@ -626,7 +634,9 @@ func (p *SpliceStripePump) runAppReader() {
 				}
 				select {
 				case eofLeg.jobCh <- stripeJob{seq: nextSeq, eof: true}:
+					eofLeg.heldByReader.Store(false)
 				case <-p.ctx.Done():
+					eofLeg.heldByReader.Store(false)
 				}
 				close(p.sendDone)
 				return
@@ -643,6 +653,9 @@ func (p *SpliceStripePump) runAppReader() {
 func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg) {
 	if l.sendRetired.CompareAndSwap(false, true) {
 		p.sendCount.Add(-1)
+		if p.cfg.OnLegRetired != nil {
+			p.cfg.OnLegRetired()
+		}
 		p.readyMu.Lock()
 		p.readyCond.Broadcast()
 		p.readyMu.Unlock()
@@ -1070,13 +1083,16 @@ func (p *SpliceStripePump) handlePeerLegRequest(l *stripeLeg, retireSender bool)
 
 func (p *SpliceStripePump) runMonitor() {
 	defer p.monitorWg.Done()
-	interval := 2 * time.Second
-	if p.cfg.MaxConnAge > 0 {
-		interval = p.cfg.MaxConnAge / 10
-		if interval < time.Second {
-			interval = time.Second
-		} else if interval > 3*time.Second {
-			interval = 3 * time.Second
+	interval := p.cfg.MonitorInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+		if p.cfg.MaxConnAge > 0 {
+			interval = p.cfg.MaxConnAge / 10
+			if interval < time.Second {
+				interval = time.Second
+			} else if interval > 3*time.Second {
+				interval = 3 * time.Second
+			}
 		}
 	}
 	ticker := time.NewTicker(interval)
@@ -1097,6 +1113,8 @@ func (p *SpliceStripePump) runMonitor() {
 
 	var lastRotate time.Time
 	var prevSendBytes uint64
+	var prevTotalRecv uint64
+	var idleTicks int
 	var degradedSendTicks int
 	prevRecv := make(map[uint64]uint64)
 	for {
@@ -1111,7 +1129,9 @@ func (p *SpliceStripePump) runMonitor() {
 		p.legsMu.Lock()
 		var activeSend []*stripeLeg
 		var activeRecv []*stripeLeg
+		var totalRecv uint64
 		for _, l := range p.legs {
+			totalRecv += l.recvBytes.Load()
 			if !l.sendRetired.Load() && !l.retireReq.Load() && l.dir != network.DirDownload {
 				activeSend = append(activeSend, l)
 			}
@@ -1121,15 +1141,109 @@ func (p *SpliceStripePump) runMonitor() {
 		}
 		p.legsMu.Unlock()
 
-		// Signal-driven adaptive send concurrency: if striping across multiple
-		// legs sustains less throughput than the pre-promotion 1-leg baseline,
-		// halve active send concurrency down to 1 leg automatically.
 		curSend := p.sendBytes.Load()
 		deltaSend := uint64(0)
 		if curSend >= prevSendBytes {
 			deltaSend = curSend - prevSendBytes
 		}
 		prevSendBytes = curSend
+		deltaRecvAll := uint64(0)
+		if totalRecv >= prevTotalRecv {
+			deltaRecvAll = totalRecv - prevTotalRecv
+		}
+		prevTotalRecv = totalRecv
+		deltaTotal := deltaSend + deltaRecvAll
+
+		// Idle leg shedding: free extra stripe legs back to the global pool
+		// once a persistent flow goes quiet so other bulk flows aren't starved.
+		if p.cfg.RequestLeg != nil && len(activeSend) > 1 {
+			if deltaTotal < 64<<10 {
+				idleTicks++
+				if idleTicks >= 3 {
+					p.readyMu.Lock()
+					var keep *stripeLeg
+					for _, l := range activeSend {
+						if l.heldByReader.Load() {
+							keep = l
+							break
+						}
+					}
+					if keep == nil && len(activeSend) > 0 {
+						keep = activeSend[0]
+					}
+					shedCount := 0
+					for _, l := range activeSend {
+						if l == keep || l.heldByReader.Load() {
+							continue
+						}
+						l.retireReq.Store(true)
+						select {
+						case l.jobCh <- stripeJob{retire: true}:
+						default:
+						}
+						shedCount++
+					}
+					kept := p.ready[:0]
+					for _, l := range p.ready {
+						if l == nil || l.retireReq.Load() || l.sendRetired.Load() {
+							continue
+						}
+						kept = append(kept, l)
+					}
+					p.ready = kept
+					p.readyCond.Broadcast()
+					p.readyMu.Unlock()
+					idleTicks = 0
+					if shedCount > 0 && p.cfg.Logger != nil {
+						p.cfg.Logger.Debugf("splice stripe shed %d idle leg(s)", shedCount)
+					}
+					continue
+				}
+			} else {
+				idleTicks = 0
+			}
+		} else {
+			idleTicks = 0
+		}
+
+		// Signal-driven single-flow scale-up: when a flow is heavily saturated
+		// and global/pool headroom allows, hot-add up to 2 extra legs per tick.
+		if p.cfg.RequestLeg != nil && p.cfg.TryReserveExtraLeg != nil && p.activeSendLimit.Load() == 0 && deltaTotal >= 4<<20 && p.cfg.MaxLegs > 0 && len(activeSend) < p.cfg.MaxLegs {
+			toAdd := p.cfg.MaxLegs - len(activeSend)
+			if toAdd > 2 {
+				toAdd = 2
+			}
+			added := 0
+			for i := 0; i < toAdd; i++ {
+				if !p.cfg.TryReserveExtraLeg() {
+					break
+				}
+				reqCtx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+				newConn, born, err := p.cfg.RequestLeg(reqCtx, network.DirAny)
+				cancel()
+				if err != nil {
+					if p.cfg.ReleaseExtraLeg != nil {
+						p.cfg.ReleaseExtraLeg()
+					}
+					break
+				}
+				if err := p.AddLeg(newConn, born, network.DirAny); err != nil {
+					newConn.Close()
+					if p.cfg.ReleaseExtraLeg != nil {
+						p.cfg.ReleaseExtraLeg()
+					}
+					break
+				}
+				added++
+			}
+			if added > 0 && p.cfg.Logger != nil {
+				p.cfg.Logger.Infof("splice stripe scaled up by +%d leg(s) (active=%d)", added, len(activeSend)+added)
+			}
+		}
+
+		// Signal-driven adaptive send concurrency: if striping across multiple
+		// legs sustains less throughput than the pre-promotion 1-leg baseline,
+		// halve active send concurrency down to 1 leg automatically.
 		if p.cfg.BaselineSendBps >= 5<<20 && deltaSend >= 1<<20 && len(activeSend) >= 2 {
 			curBps := deltaSend * uint64(time.Second) / uint64(interval)
 			if curBps < p.cfg.BaselineSendBps*3/4 {

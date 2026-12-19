@@ -911,3 +911,61 @@ func TestSpliceStripeHalfCloseUploadResponseNoDrop(t *testing.T) {
 		}
 	}
 }
+
+func TestSpliceStripeIdleLegShedding(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	legsA := make([]SpliceStripeLegSpec, 4)
+	legsB := make([]SpliceStripeLegSpec, 4)
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		a, b := stripeTCPPair(t)
+		legsA[i] = SpliceStripeLegSpec{Conn: a, Born: now, Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: b, Born: now, Dir: network.DirAny}
+	}
+
+	var retired atomic.Int32
+	noopReq := func(context.Context, network.DialDirection) (net.Conn, time.Time, error) {
+		return nil, time.Time{}, io.EOF
+	}
+	pA := NewSpliceStripePump(SpliceStripeConfig{
+		ChunkCap:        64 << 10,
+		MonitorInterval: 40 * time.Millisecond,
+		RequestLeg:      noopReq,
+		OnLegRetired:    func() { retired.Add(1) },
+	}, legsA)
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, legsB)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && retired.Load() < 3 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := retired.Load(); got != 3 {
+		t.Fatalf("expected 3 idle legs retired, got %d", got)
+	}
+
+	// Remaining 1 leg must still deliver data cleanly.
+	msg := []byte("after-idle-shedding-ok")
+	go func() {
+		_, _ = appASide.Write(msg)
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("read after shed: %v", err)
+	}
+	if string(got) != string(msg) {
+		t.Fatalf("data mismatch after shed: got %q want %q", string(got), string(msg))
+	}
+	wg.Wait()
+}

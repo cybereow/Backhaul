@@ -44,8 +44,21 @@ type rawResumableFlow struct {
 	epoch   uint64
 	curDead <-chan struct{}
 
-	bulkTried          atomic.Bool
-	stripeLegsClaimed  atomic.Int32
+	bulkTried         atomic.Bool
+	stripeLegsClaimed atomic.Int32
+}
+
+func (f *rawResumableFlow) releaseOneStripeLeg(total *atomic.Int32) {
+	for {
+		cur := f.stripeLegsClaimed.Load()
+		if cur <= 0 {
+			return
+		}
+		if f.stripeLegsClaimed.CompareAndSwap(cur, cur-1) {
+			total.Add(-1)
+			return
+		}
+	}
 }
 
 func (f *rawResumableFlow) setTunnel(born time.Time, dead <-chan struct{}) {
@@ -430,6 +443,25 @@ func (s *WsTransport) reserveStripeLegs(rawStripe int) int {
 	}
 }
 
+func (s *WsTransport) tryReserveExtraStripeLeg(rawStripe int) bool {
+	if rawStripe < 2 || len(s.tunnelChannel) <= 2 {
+		return false
+	}
+	maxTotalLegs := int32(rawStripe * 2)
+	if maxTotalLegs > 15 {
+		maxTotalLegs = 15
+	}
+	for {
+		used := s.activeStripeLegs.Load()
+		if used >= maxTotalLegs {
+			return false
+		}
+		if s.activeStripeLegs.CompareAndSwap(used, used+1) {
+			return true
+		}
+	}
+}
+
 func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 	if !f.sw.Swappable() {
 		return
@@ -574,15 +606,33 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			return leg, tc.born, nil
 		}
 		var createdPump *handlers.SpliceStripePump
+		maxLegs := s.config.RawStripe * 2
+		if maxLegs > 15 {
+			maxLegs = 15
+		}
 		err := f.sw.Promote(ctx, legs, func() (net.Conn, error) {
 			pump := handlers.NewSpliceStripePump(handlers.SpliceStripeConfig{
 				MaxConnAge:      s.config.MaxConnAge,
 				BaselineSendBps: upBaseline,
+				MaxLegs:         maxLegs,
 				Usage:           s.usageMonitor,
 				RemotePort:      remotePort,
 				Sniffer:         s.config.Sniffer,
 				Logger:          s.logger,
 				RequestLeg:      requestAddLeg,
+				TryReserveExtraLeg: func() bool {
+					if !s.tryReserveExtraStripeLeg(s.config.RawStripe) {
+						return false
+					}
+					f.stripeLegsClaimed.Add(1)
+					return true
+				},
+				ReleaseExtraLeg: func() {
+					f.releaseOneStripeLeg(&s.activeStripeLegs)
+				},
+				OnLegRetired: func() {
+					f.releaseOneStripeLeg(&s.activeStripeLegs)
+				},
 			}, specs)
 			createdPump = pump
 			return handlers.AsDirectPumpConn(pump), nil

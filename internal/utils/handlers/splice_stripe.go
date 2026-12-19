@@ -495,10 +495,10 @@ func (p *SpliceStripePump) runAppReader() {
 				}
 
 				var ectNs float64
-				if m.wan && m.tp.DeliveryRate > 0 {
+				if m.wan && m.tp.BytesAcked >= 256<<10 && m.tp.DeliveryRate > 0 {
 					backlog := uint64(m.tp.NotSent) + uint64(m.tp.Unacked)*uint64(m.tp.MSS)
 					ectNs = float64(m.tp.RTT) + (float64(backlog+uint64(legChunk))/float64(m.tp.DeliveryRate))*float64(time.Second)
-					if l.pendingReplace.Load() || (maxRate > 0 && m.tp.BytesAcked >= 256<<10 && m.tp.DeliveryRate < maxRate/4) {
+					if l.pendingReplace.Load() || (maxRate > 0 && m.tp.DeliveryRate < maxRate/4) {
 						ectNs += slowPenaltyNs
 					}
 				} else if m.wan {
@@ -1122,7 +1122,9 @@ func (p *SpliceStripePump) runMonitor() {
 	var prevSendBytes uint64
 	var prevTotalRecv uint64
 	var idleTicks int
-	var degradedSendTicks int
+	externallyPinned := p.activeSendLimit.Load() > 0
+	sendCtrl := newSendConcurrencyController(p.cfg.BaselineSendBps)
+	recvScaleCtrl := newSendConcurrencyController(0)
 	prevRecv := make(map[uint64]uint64)
 	for {
 		select {
@@ -1213,70 +1215,81 @@ func (p *SpliceStripePump) runMonitor() {
 			idleTicks = 0
 		}
 
-		// Signal-driven single-flow scale-up: when a flow is heavily saturated
-		// and global/pool headroom allows, hot-add up to 2 extra legs per tick.
-		if p.cfg.RequestLeg != nil && p.cfg.TryReserveExtraLeg != nil && p.activeSendLimit.Load() == 0 && deltaTotal >= 4<<20 && p.cfg.MaxLegs > 0 && len(activeSend) < p.cfg.MaxLegs {
-			toAdd := p.cfg.MaxLegs - len(activeSend)
-			if toAdd > 2 {
-				toAdd = 2
-			}
-			added := 0
-			for i := 0; i < toAdd; i++ {
-				if !p.cfg.TryReserveExtraLeg() {
-					break
+		// Per-direction signal-driven concurrency control: each side tracks
+		// its own send and receive rate curves independently so asymmetric paths
+		// converge to their optimal concurrency without hardcoded provider caps.
+		sendBps := deltaSend * uint64(time.Second) / uint64(interval)
+		recvBps := deltaRecvAll * uint64(time.Second) / uint64(interval)
+		sendAllowScale := false
+		recvAllowScale := false
+		if !externallyPinned && deltaSend >= 1<<20 && len(activeSend) >= 2 {
+			newLim, allow, changed := sendCtrl.observe(sendBps, len(activeSend))
+			sendAllowScale = allow
+			if changed {
+				p.activeSendLimit.Store(int32(newLim))
+				p.readyMu.Lock()
+				p.readyCond.Broadcast()
+				p.readyMu.Unlock()
+				if p.cfg.Logger != nil {
+					p.cfg.Logger.Infof("splice stripe adapting send concurrency to %d leg(s) (cur=%d MB/s, best=%d MB/s @ %d legs)", newLim, sendBps>>20, sendCtrl.bestBps>>20, sendCtrl.bestK)
 				}
-				reqCtx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
-				newConn, born, err := p.cfg.RequestLeg(reqCtx, network.DirAny)
-				cancel()
-				if err != nil {
-					if p.cfg.ReleaseExtraLeg != nil {
-						p.cfg.ReleaseExtraLeg()
-					}
-					break
-				}
-				if err := p.AddLeg(newConn, born, network.DirAny); err != nil {
-					newConn.Close()
-					if p.cfg.ReleaseExtraLeg != nil {
-						p.cfg.ReleaseExtraLeg()
-					}
-					break
-				}
-				added++
-			}
-			if added > 0 && p.cfg.Logger != nil {
-				p.cfg.Logger.Infof("splice stripe scaled up by +%d leg(s) (active=%d)", added, len(activeSend)+added)
 			}
 		}
+		if deltaRecvAll >= 1<<20 && len(activeRecv) >= 2 {
+			_, recvAllowScale, _ = recvScaleCtrl.observe(recvBps, len(activeRecv))
+		}
 
-		// Signal-driven adaptive send concurrency: if striping across multiple
-		// legs sustains less throughput than the pre-promotion 1-leg baseline,
-		// halve active send concurrency down to 1 leg automatically.
-		if p.cfg.BaselineSendBps >= 5<<20 && deltaSend >= 1<<20 && len(activeSend) >= 2 {
-			curBps := deltaSend * uint64(time.Second) / uint64(interval)
-			if curBps < p.cfg.BaselineSendBps*3/4 {
-				degradedSendTicks++
-				if degradedSendTicks >= 2 {
-					curLim := int(p.activeSendLimit.Load())
-					if curLim == 0 {
-						curLim = len(activeSend)
-					}
-					if curLim > 1 {
-						newLim := curLim / 2
-						if newLim < 1 {
-							newLim = 1
-						}
-						p.activeSendLimit.Store(int32(newLim))
-						p.readyMu.Lock()
-						p.readyCond.Broadcast()
-						p.readyMu.Unlock()
-						if p.cfg.Logger != nil {
-							p.cfg.Logger.Infof("splice stripe adapting send concurrency to %d leg(s) (cur=%d MB/s < 1-leg baseline=%d MB/s)", newLim, curBps>>20, p.cfg.BaselineSendBps>>20)
-						}
-					}
-					degradedSendTicks = 0
+		// Signal-driven single-flow scale-up: only hot-add extra legs when the
+		// dominant direction's controller allows scaling up, all current send
+		// legs have been utilized, and pool headroom allows.
+		dominantSend := deltaSend >= deltaRecvAll
+		scalePermitted := (dominantSend && sendAllowScale) || (!dominantSend && recvAllowScale)
+		if p.cfg.RequestLeg != nil && p.cfg.TryReserveExtraLeg != nil && !externallyPinned && scalePermitted && deltaTotal >= 4<<20 && p.cfg.MaxLegs > 0 && len(activeSend) < p.cfg.MaxLegs {
+			allUsed := true
+			for _, l := range activeSend {
+				if l.samples.Load() == 0 && l.recvBytes.Load() == 0 {
+					allUsed = false
+					break
 				}
-			} else {
-				degradedSendTicks = 0
+			}
+			if allUsed {
+				toAdd := p.cfg.MaxLegs - len(activeSend)
+				if toAdd > 2 {
+					toAdd = 2
+				}
+				added := 0
+				for i := 0; i < toAdd; i++ {
+					if !p.cfg.TryReserveExtraLeg() {
+						break
+					}
+					reqCtx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+					newConn, born, err := p.cfg.RequestLeg(reqCtx, network.DirAny)
+					cancel()
+					if err != nil {
+						if p.cfg.ReleaseExtraLeg != nil {
+							p.cfg.ReleaseExtraLeg()
+						}
+						break
+					}
+					if err := p.AddLeg(newConn, born, network.DirAny); err != nil {
+						newConn.Close()
+						if p.cfg.ReleaseExtraLeg != nil {
+							p.cfg.ReleaseExtraLeg()
+						}
+						break
+					}
+					added++
+				}
+				if added > 0 {
+					if dominantSend {
+						sendCtrl.noteScaledUp(len(activeSend), sendBps)
+					} else {
+						recvScaleCtrl.noteScaledUp(len(activeRecv), recvBps)
+					}
+					if p.cfg.Logger != nil {
+						p.cfg.Logger.Infof("splice stripe scaled up by +%d leg(s) (active=%d)", added, len(activeSend)+added)
+					}
+				}
 			}
 		}
 

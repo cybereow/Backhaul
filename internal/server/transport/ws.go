@@ -542,7 +542,7 @@ func (s *WsTransport) clampContainerConn(c net.Conn, rcvClamp, sendLowat int, us
 	if c == nil {
 		return
 	}
-	if s.memLimit > 0 && used <= s.memLimit*3/4 {
+	if s.memLimit > 0 && used > s.memLimit/2 && used <= s.memLimit*3/4 {
 		localBuf := proclimits.SocketBufferCap() / 4
 		if localBuf < 64<<10 {
 			localBuf = 64 << 10
@@ -671,7 +671,7 @@ func (s *WsTransport) clampStripeFlowSockets(conns ...net.Conn) {
 		if c == nil {
 			continue
 		}
-		if s.memLimit > 0 && used <= s.memLimit/2 {
+		if s.memLimit > 0 && used > s.memLimit/2 && used <= s.memLimit*3/4 {
 			if rtt, applied := network.ClampLowRTTContainerSocket(c, stripeBuf, 10*time.Millisecond); applied {
 				if s.lowRTTLogged.CompareAndSwap(false, true) {
 					s.logger.Infof("container low-RTT stripe path detected (rtt=%v): bounding per-leg SO_RCVBUF/SO_SNDBUF to %d KB", rtt, stripeBuf>>10)

@@ -17,6 +17,13 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+var stripePageSize = func() int {
+	if p := os.Getpagesize(); p > 0 {
+		return p
+	}
+	return 4096
+}()
+
 var stripeBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, stripeHdrLen+dynamicPipeCapacity(0))
@@ -94,6 +101,7 @@ type stripeLeg struct {
 	backoffRun     atomic.Int32
 	slowRun        atomic.Int32
 	recvSlowRun    atomic.Int32
+	localHop       atomic.Bool
 }
 
 // SpliceStripePump multiplexes one logical byte stream across multiple raw
@@ -436,10 +444,22 @@ func (p *SpliceStripePump) runAppReader() {
 				ok  bool
 				wan bool
 			}
-			metas := make([]legMeta, len(p.ready))
+			var metaBuf [16]legMeta
+			var metas []legMeta
+			if len(p.ready) <= len(metaBuf) {
+				metas = metaBuf[:len(p.ready)]
+			} else {
+				metas = make([]legMeta, len(p.ready))
+			}
 			var maxRate uint64
 			for i, l := range p.ready {
+				if l.localHop.Load() {
+					continue
+				}
 				tp, ok := network.TCPPathInfo(l.conn)
+				if ok && tp.RTT > 0 && tp.RTT < 5*time.Millisecond {
+					l.localHop.Store(true)
+				}
 				wan := ok && tp.RTT >= 5*time.Millisecond
 				metas[i] = legMeta{tp: tp, ok: ok, wan: wan}
 				if wan && tp.BytesAcked >= 256<<10 && tp.DeliveryRate > maxRate {
@@ -447,10 +467,7 @@ func (p *SpliceStripePump) runAppReader() {
 				}
 			}
 
-			page := os.Getpagesize()
-			if page <= 0 {
-				page = 4096
-			}
+			page := stripePageSize
 			minChunk := 4 * page
 			if minChunk < 16<<10 {
 				minChunk = 16 << 10
@@ -903,7 +920,7 @@ func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
 							n, err = copyRawN(p.appWrtTCP, l.conn, int64(length))
 						}
 					} else {
-						n, err = copyRawN(p.app, l.conn, int64(length))
+						n, err = copyStripeN(p.app, l.conn, int64(length))
 					}
 					if p.cfg.Sniffer && n > 0 && p.cfg.Usage != nil {
 						p.cfg.Usage.AddOrUpdatePort(p.cfg.RemotePort, uint64(n))
@@ -1299,6 +1316,7 @@ func (p *SpliceStripePump) runMonitor() {
 		for _, l := range activeSend {
 			if tp, ok := network.TCPPathInfo(l.conn); ok {
 				paths[l.id] = tp
+				l.localHop.Store(tp.RTT > 0 && tp.RTT < 5*time.Millisecond)
 				if tp.RTT >= 5*time.Millisecond && tp.BytesAcked >= 512<<10 && tp.DeliveryRate > maxDelivery {
 					maxDelivery = tp.DeliveryRate
 				}
@@ -1437,6 +1455,37 @@ func (p *SpliceStripePump) runMonitor() {
 			}
 		}
 	}
+}
+
+func copyStripeN(dst, src net.Conn, n int64) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+	bp := stripeBufPool.Get().(*[]byte)
+	defer stripeBufPool.Put(bp)
+	buf := *bp
+	var total int64
+	for total < n {
+		rem := n - total
+		chunk := len(buf)
+		if int64(chunk) > rem {
+			chunk = int(rem)
+		}
+		nr, rerr := src.Read(buf[:chunk])
+		if nr > 0 {
+			if werr := writeFullRaw(dst, buf[:nr]); werr != nil {
+				return total, werr
+			}
+			total += int64(nr)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) && total == n {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
+	return total, nil
 }
 
 func writeFullRaw(c net.Conn, b []byte) error {

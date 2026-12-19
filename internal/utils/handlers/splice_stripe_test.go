@@ -969,3 +969,56 @@ func TestSpliceStripeIdleLegShedding(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSpliceStripeAddLegBeforeRunDirect(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	legsA := make([]SpliceStripeLegSpec, 2)
+	legsB := make([]SpliceStripeLegSpec, 2)
+	now := time.Now()
+	for i := 0; i < 2; i++ {
+		a, b := stripeTCPPair(t)
+		legsA[i] = SpliceStripeLegSpec{Conn: a, Born: now, Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: b, Born: now, Dir: network.DirAny}
+	}
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, legsA)
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, legsB)
+
+	// Hot-add extra legs BEFORE RunDirect starts — must not nil-deref p.ctx.
+	for i := 0; i < 2; i++ {
+		a, b := stripeTCPPair(t)
+		if err := pA.AddLeg(a, now, network.DirAny); err != nil {
+			t.Fatalf("pA.AddLeg before RunDirect: %v", err)
+		}
+		if err := pB.AddLeg(b, now, network.DirAny); err != nil {
+			t.Fatalf("pB.AddLeg before RunDirect: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+	go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+
+	payload := make([]byte, 256<<10)
+	_, _ = rand.Read(payload)
+	want := sha256.Sum256(payload)
+	go func() {
+		_, _ = appASide.Write(payload)
+		_ = appASide.CloseWrite()
+		_ = appBSide.CloseWrite()
+	}()
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("readall: %v", err)
+	}
+	if sha256.Sum256(got) != want {
+		t.Fatalf("sha256 mismatch (got %d bytes)", len(got))
+	}
+	wg.Wait()
+}

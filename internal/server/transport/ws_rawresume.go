@@ -497,8 +497,12 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			leg *handlers.DetachedRawConn
 			raw net.Conn
 		}
-		claimed := make([]claimedLeg, 0, nTarget)
-		for i := 0; i < nTarget; i++ {
+		initTarget := nTarget
+		if initTarget > 4 {
+			initTarget = 4
+		}
+		claimed := make([]claimedLeg, 0, initTarget)
+		for i := 0; i < initTarget; i++ {
 			if len(claimed) >= 2 && len(s.tunnelChannel) <= 1 {
 				break
 			}
@@ -651,14 +655,18 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 				reserved = 0
 				g.start(func() {
 					remaining := extra
+					added := 0
 					defer func() {
 						if remaining > 0 {
 							s.activeStripeLegs.Add(-remaining)
 						}
+						if added > 0 {
+							s.logger.Infof("raw flow %016x scaled up to %d-leg zero-copy splice stripe", f.id, f.stripeLegsClaimed.Load())
+						}
 					}()
 					scaleCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 					defer cancel()
-					added := 0
+					retries := int(extra)
 					for remaining > 0 {
 						select {
 						case s.reqNewConnChan <- struct{}{}:
@@ -683,6 +691,10 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 						}
 						leg, born, err := requestAddLeg(scaleCtx, network.DirAny)
 						if err != nil {
+							if scaleCtx.Err() == nil && retries > 0 {
+								retries--
+								continue
+							}
 							return
 						}
 						if err := createdPump.AddLeg(leg, born, network.DirAny); err != nil {
@@ -692,9 +704,6 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 						f.stripeLegsClaimed.Add(1)
 						remaining--
 						added++
-					}
-					if added > 0 {
-						s.logger.Infof("raw flow %016x scaled up to %d-leg zero-copy splice stripe", f.id, f.stripeLegsClaimed.Load())
 					}
 				})
 			} else {

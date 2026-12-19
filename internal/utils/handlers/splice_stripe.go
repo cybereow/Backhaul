@@ -86,6 +86,7 @@ type stripeLeg struct {
 	retireReq      atomic.Bool
 	heldByReader   atomic.Bool
 	sendRetired    atomic.Bool
+	sendClosed     atomic.Bool
 	recvRetired    atomic.Bool
 	pendingReplace atomic.Bool
 	recvBytes      atomic.Uint64
@@ -139,6 +140,7 @@ type SpliceStripePump struct {
 	aborted         atomic.Bool
 	wg              sync.WaitGroup
 	monitorWg       sync.WaitGroup
+	started         bool
 	peerReplaceMu   sync.Mutex
 	lastPeerReplace time.Time
 	peerReplacing   atomic.Bool
@@ -198,6 +200,7 @@ func (p *SpliceStripePump) registerLeg(conn net.Conn, born time.Time, dir networ
 		ctrlCh:   make(chan uint64, 2),
 	}
 	p.legs = append(p.legs, l)
+	shouldStart := startLoops && p.started
 	p.legsMu.Unlock()
 
 	if dir != network.DirDownload {
@@ -206,7 +209,7 @@ func (p *SpliceStripePump) registerLeg(conn net.Conn, born time.Time, dir networ
 	if dir != network.DirUpload {
 		p.recvCount.Add(1)
 	}
-	if startLoops {
+	if shouldStart {
 		p.startLegWorkers(l)
 	}
 	return l
@@ -335,10 +338,14 @@ func (p *SpliceStripePump) RunDirect(ctx context.Context, app net.Conn) {
 		p.abort()
 		return
 	}
+	p.legsMu.Lock()
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	p.app = app
 	p.appReadTCP = unwrapTCPConn(app)
 	p.appWrtTCP = unwrapWriteTCPConn(app)
+	p.started = true
+	initial := append([]*stripeLeg(nil), p.legs...)
+	p.legsMu.Unlock()
 
 	go func() {
 		select {
@@ -348,9 +355,6 @@ func (p *SpliceStripePump) RunDirect(ctx context.Context, app net.Conn) {
 		}
 	}()
 
-	p.legsMu.Lock()
-	initial := append([]*stripeLeg(nil), p.legs...)
-	p.legsMu.Unlock()
 	if len(initial) == 0 {
 		close(p.done)
 		p.abort()
@@ -663,6 +667,7 @@ func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg) {
 		hdr[0] = stripeFlagRetire
 		_ = writeFullRaw(l.conn, hdr[:])
 		closeWrite(l.conn)
+		l.sendClosed.Store(true)
 		if l.dir == network.DirUpload || l.recvRetired.Load() {
 			l.conn.Close()
 		}
@@ -844,8 +849,10 @@ func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
 		length := binary.BigEndian.Uint32(hdr[9:13])
 
 		if flags == stripeFlagRetire {
+			_ = l.conn.SetReadDeadline(time.Now().Add(time.Second))
+			_, _ = io.Copy(io.Discard, l.conn)
 			l.recvRetired.Store(true)
-			if l.dir == network.DirDownload || l.sendRetired.Load() {
+			if l.dir == network.DirDownload || l.sendClosed.Load() {
 				l.conn.Close()
 			}
 			return

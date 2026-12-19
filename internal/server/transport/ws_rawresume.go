@@ -546,6 +546,34 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 		s.clampActiveFlowSockets(f.userConn)
 
 		upBaseline, _ := f.sw.BaselineRates()
+		requestAddLeg := func(rctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
+			tc, err := s.claimRawTunnelWithGen(rctx, g, 2*time.Second)
+			if err != nil {
+				return nil, time.Time{}, err
+			}
+			msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSpliceAddLeg, 0)
+			if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
+				tc.conn.Close()
+				g.release(tc.conn)
+				return nil, time.Time{}, err
+			}
+			left, raw := tc.conn.Detach()
+			leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tc.conn) })
+			_ = leg.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
+			accept, _, err := utils.ReadAttachVerdict(leg)
+			if err != nil || !accept {
+				leg.Close()
+				if err != nil {
+					return nil, time.Time{}, err
+				}
+				return nil, time.Time{}, errAttachRefused
+			}
+			_ = leg.SetDeadline(time.Time{})
+			s.clampStripeFlowSockets(raw)
+			s.clampActiveFlowSockets(f.userConn)
+			return leg, tc.born, nil
+		}
+		var createdPump *handlers.SpliceStripePump
 		err := f.sw.Promote(ctx, legs, func() (net.Conn, error) {
 			pump := handlers.NewSpliceStripePump(handlers.SpliceStripeConfig{
 				MaxConnAge:      s.config.MaxConnAge,
@@ -554,34 +582,9 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 				RemotePort:      remotePort,
 				Sniffer:         s.config.Sniffer,
 				Logger:          s.logger,
-				RequestLeg: func(rctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
-					tc, err := s.claimRawTunnelWithGen(rctx, g, 2*time.Second)
-					if err != nil {
-						return nil, time.Time{}, err
-					}
-					msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSpliceAddLeg, 0)
-					if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
-						tc.conn.Close()
-						g.release(tc.conn)
-						return nil, time.Time{}, err
-					}
-					left, raw := tc.conn.Detach()
-					leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tc.conn) })
-					_ = leg.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
-					accept, _, err := utils.ReadAttachVerdict(leg)
-					if err != nil || !accept {
-						leg.Close()
-						if err != nil {
-							return nil, time.Time{}, err
-						}
-						return nil, time.Time{}, errAttachRefused
-					}
-					_ = leg.SetDeadline(time.Time{})
-					s.clampStripeFlowSockets(raw)
-					s.clampActiveFlowSockets(f.userConn)
-					return leg, tc.born, nil
-				},
+				RequestLeg:      requestAddLeg,
 			}, specs)
+			createdPump = pump
 			return handlers.AsDirectPumpConn(pump), nil
 		})
 		if err != nil {
@@ -590,13 +593,66 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			}
 			f.sw.ClearBulkTrigger()
 		} else {
-			if diff := int32(len(claimed)) - reserved; diff != 0 {
-				s.activeStripeLegs.Add(diff)
-			}
-			reserved = 0
+			extra := reserved - int32(len(claimed))
 			f.stripeLegsClaimed.Store(int32(len(claimed)))
 			s.moves.Add(1)
 			s.logger.Infof("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
+			if extra > 0 && createdPump != nil {
+				reserved = 0
+				g.start(func() {
+					remaining := extra
+					defer func() {
+						if remaining > 0 {
+							s.activeStripeLegs.Add(-remaining)
+						}
+					}()
+					scaleCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+					defer cancel()
+					added := 0
+					for remaining > 0 {
+						select {
+						case s.reqNewConnChan <- struct{}{}:
+						default:
+						}
+						ready := false
+						for !ready {
+							if len(s.tunnelChannel) > 1 {
+								ready = true
+								break
+							}
+							t := time.NewTimer(50 * time.Millisecond)
+							select {
+							case <-t.C:
+							case <-scaleCtx.Done():
+								t.Stop()
+								return
+							case <-f.sw.DoneWait():
+								t.Stop()
+								return
+							}
+						}
+						leg, born, err := requestAddLeg(scaleCtx, network.DirAny)
+						if err != nil {
+							return
+						}
+						if err := createdPump.AddLeg(leg, born, network.DirAny); err != nil {
+							leg.Close()
+							return
+						}
+						f.stripeLegsClaimed.Add(1)
+						remaining--
+						added++
+					}
+					if added > 0 {
+						s.logger.Infof("raw flow %016x scaled up to %d-leg zero-copy splice stripe", f.id, f.stripeLegsClaimed.Load())
+					}
+				})
+			} else {
+				if extra != 0 {
+					s.activeStripeLegs.Add(-extra)
+				}
+				reserved = 0
+			}
 		}
 		return
 	}

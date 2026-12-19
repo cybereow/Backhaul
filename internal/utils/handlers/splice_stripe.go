@@ -458,7 +458,7 @@ func (p *SpliceStripePump) runAppReader() {
 			bestIdx := 0
 			var bestECT float64
 			var bestTP network.TCPPath
-			var bestCwnd uint64
+			var bestNotSentCap uint64
 			bestChunk := p.chunkCap
 			bestOK := false
 			preferSingleHot := p.activeSendLimit.Load() == 1
@@ -508,27 +508,36 @@ func (p *SpliceStripePump) runAppReader() {
 						cwndBytes = c
 					}
 				}
+				notSentCap := cwndBytes
+				if m.wan && m.tp.BytesAcked >= 256<<10 && m.tp.DeliveryRate > 0 && m.tp.RTT > 0 {
+					bdp := (m.tp.DeliveryRate * uint64(m.tp.RTT)) / uint64(time.Second)
+					if floor := uint64(2 * legChunk); bdp < floor {
+						bdp = floor
+					}
+					if bdp < notSentCap {
+						notSentCap = bdp
+					}
+				}
 				tieBreakHot := preferSingleHot && ectNs == bestECT && !m.wan && l.id < p.ready[bestIdx].id
 				if i == 0 || ectNs < bestECT || tieBreakHot || (ectNs == bestECT && m.wan && bestOK && bestTP.RTT >= 5*time.Millisecond && m.tp.RTT < bestTP.RTT) {
 					bestIdx = i
 					bestECT = ectNs
 					bestTP = m.tp
-					bestCwnd = cwndBytes
+					bestNotSentCap = notSentCap
 					bestChunk = legChunk
 					bestOK = m.ok
 				}
 			}
 
-			// On WAN hops (RTT >= 5ms), if even the lightest ready leg already has
-			// a full cwnd of unsent bytes queued in the kernel, wait a fraction of
-			// its live RTT before enqueueing another chunk so we saturate BDP
-			// without building multi-megabyte send-queue bufferbloat.
-			if !forEOF && bestOK && bestTP.RTT >= 5*time.Millisecond && uint64(bestTP.NotSent) >= bestCwnd {
-				waitStep := bestTP.RTT / 4
+			// On WAN hops (RTT >= 5ms), bound unsent kernel queue bytes to the
+			// live BDP (never exceeding cwnd) so we keep the pipe saturated without
+			// building multi-megabyte BBR send-queue bloat.
+			if !forEOF && bestOK && bestTP.RTT >= 5*time.Millisecond && uint64(bestTP.NotSent) >= bestNotSentCap {
+				waitStep := bestTP.RTT / 8
 				if waitStep < time.Millisecond {
 					waitStep = time.Millisecond
-				} else if waitStep > 15*time.Millisecond {
-					waitStep = 15 * time.Millisecond
+				} else if waitStep > 5*time.Millisecond {
+					waitStep = 5 * time.Millisecond
 				}
 				p.readyMu.Unlock()
 				timer := time.NewTimer(waitStep)

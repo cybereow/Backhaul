@@ -22,12 +22,14 @@ func TCPDeliveryInfo(net.Conn) (TCPDelivery, bool) { return TCPDelivery{}, false
 // TCPPath mirrors the Linux type; it is never filled in here.
 type TCPPath struct {
 	RTT           time.Duration
+	RTTVar        time.Duration
 	NotSent       uint32
 	Unacked       uint32
 	Cwnd          uint32
 	MSS           uint32
 	DeliveryRate  uint64
 	Retrans       uint32
+	DataSegsOut   uint32
 	BytesAcked    uint64
 	BytesRecv     uint64
 	Busy          time.Duration

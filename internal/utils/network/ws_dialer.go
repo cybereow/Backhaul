@@ -98,7 +98,7 @@ func OffersCapability(h http.Header, token string) bool {
 // plain ws/wss handshake, byte for byte.
 type DialOption func(*dialOptions)
 
-type dialOptions struct{ muxFraming, offerHalfClose, stealth bool }
+type dialOptions struct{ muxFraming, offerHalfClose, stealth, tlsFragment bool }
 
 // WithMuxFraming offers MuxSubprotocol in the upgrade request and requires the
 // server to echo it; otherwise the dial fails with ErrMuxFramingNotNegotiated.
@@ -115,6 +115,10 @@ func WithStealthHandshake() DialOption { return func(o *dialOptions) { o.stealth
 // is checked, and can be rejected, on its own. Only wsmux/wssmux clients use it.
 func WithHalfCloseOffer() DialOption { return func(o *dialOptions) { o.offerHalfClose = true } }
 
+// WithTLSFragment fragments the initial TLS ClientHello record across small TCP
+// segments for paths with SNI-inspecting DPI.
+func WithTLSFragment() DialOption { return func(o *dialOptions) { o.tlsFragment = true } }
+
 func WebSocketDialer(ctx context.Context, addr string, edgeIP string, path string, timeout time.Duration, keepalive time.Duration, nodelay bool, token string, userAgent string, mode config.TransportType, retry int, SO_RCVBUF int, SO_SNDBUF int, mss int, tlsVerify bool, opts ...DialOption) (*WebSocketConn, error) {
 	var tunnelWSConn *WebSocketConn
 	var err error
@@ -129,7 +133,7 @@ func WebSocketDialer(ctx context.Context, addr string, edgeIP string, path strin
 
 	for i := 0; i < retries; i++ {
 		// Attempt to dial the WebSocket
-		tunnelWSConn, err = attemptDialWebSocket(ctx, addr, edgeIP, path, timeout, keepalive, nodelay, token, userAgent, mode, SO_RCVBUF, SO_SNDBUF, mss, tlsVerify, o.muxFraming, o.offerHalfClose, o.stealth)
+		tunnelWSConn, err = attemptDialWebSocket(ctx, addr, edgeIP, path, timeout, keepalive, nodelay, token, userAgent, mode, SO_RCVBUF, SO_SNDBUF, mss, tlsVerify, o.muxFraming, o.offerHalfClose, o.stealth, o.tlsFragment)
 		if err == nil {
 			// If successful, return the connection
 			return tunnelWSConn, nil
@@ -162,7 +166,7 @@ func WebSocketDialer(ctx context.Context, addr string, edgeIP string, path strin
 	return nil, err
 }
 
-func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path string, timeout time.Duration, keepalive time.Duration, nodelay bool, token string, userAgent string, mode config.TransportType, SO_RCVBUF int, SO_SNDBUF int, mss int, tlsVerify bool, muxFraming bool, offerHalfClose bool, stealth bool) (*WebSocketConn, error) {
+func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path string, timeout time.Duration, keepalive time.Duration, nodelay bool, token string, userAgent string, mode config.TransportType, SO_RCVBUF int, SO_SNDBUF int, mss int, tlsVerify bool, muxFraming bool, offerHalfClose bool, stealth bool, tlsFragment bool) (*WebSocketConn, error) {
 	// Generate a random X-user-id
 	n, err := rand.Int(rand.Reader, big.NewInt(1<<31))
 	if err != nil {
@@ -262,7 +266,7 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 				// self-signed certs at the cost of exposing the token to an
 				// on-path MITM. This is standard certificate-chain/hostname
 				// verification, not certificate pinning.
-				conn, err := UtlsDialTLS(ctx, edgeIP, sniHost, !tlsVerify, []string{"http/1.1"}, timeout, keepalive, nodelay, SO_RCVBUF, SO_SNDBUF, mss)
+				conn, err := UtlsDialTLSOpts(ctx, edgeIP, sniHost, !tlsVerify, []string{"http/1.1"}, timeout, keepalive, nodelay, SO_RCVBUF, SO_SNDBUF, mss, tlsFragment)
 				if err != nil {
 					return nil, err
 				}

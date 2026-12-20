@@ -230,7 +230,11 @@ func (s *WsMuxTransport) awaitReplacement(g *wsGeneration, session *smux.Session
 	}
 	poll := time.NewTicker(pollEvery)
 	defer poll.Stop()
-	reask := time.NewTicker(utils.JitterDuration(rotateRetryInterval))
+	retryEvery := rotateRetryInterval
+	if s.config.MaxDrain > 0 {
+		retryEvery = min(rotateRetryInterval, max(2*time.Second, s.config.MaxDrain/4))
+	}
+	reask := time.NewTicker(utils.JitterDuration(retryEvery))
 	defer reask.Stop()
 
 	// One event per decision for a replacement that is late (the anomaly worth

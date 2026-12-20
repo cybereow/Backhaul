@@ -286,7 +286,7 @@ func (s *WsMuxTransport) openStripedLegsOn(n int) ([]*smux.Stream, []*smux.Sessi
 	streams := make([]*smux.Stream, 0, n)
 	sessions := make([]*smux.Session, 0, n)
 	for _, ps := range chosen {
-		stream, err := ps.session.OpenStream()
+		stream, err := ps.session.OpenStreamWithin(plainOpenTimeout)
 		if err != nil {
 			for _, st := range streams {
 				st.Close()

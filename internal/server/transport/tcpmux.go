@@ -197,8 +197,8 @@ func (s *TcpMuxTransport) channelHandshake() {
 			// Resetting the deadline (removes any existing deadline)
 			conn.SetReadDeadline(time.Time{})
 
-			if msg != s.config.Token {
-				s.logger.Warnf("invalid security token received: %s", msg)
+			if !authorizedToken(msg, s.config.Token) {
+				s.logger.Warnf("invalid security token received from %s", conn.RemoteAddr())
 				conn.Close()
 				continue
 			}

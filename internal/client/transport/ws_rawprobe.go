@@ -24,6 +24,16 @@ import (
 // path that stopped carrying raw bytes.
 const defaultRawProbeInterval = 5 * time.Minute
 
+func (c *WsTransport) triggerRawProbe() {
+	if c.rawProbeWake == nil {
+		return
+	}
+	select {
+	case c.rawProbeWake <- struct{}{}:
+	default:
+	}
+}
+
 func (c *WsTransport) rawProbeLoop() {
 	ctx := c.ctx
 	interval := c.config.RawProbeInterval
@@ -48,13 +58,28 @@ func (c *WsTransport) rawProbeLoop() {
 	fails := 0
 	firstRound := true
 	for {
+		wokenByControl := false
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-c.rawProbeWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			wokenByControl = true
+		case <-timer.C:
 		}
-		if !firstRound && (!c.gov.canStartTunnel(time.Now()) || c.gov.failing()) {
-			wait = min(interval, 15*time.Second)
+		if !firstRound && (!c.gov.canStartTunnel(time.Now()) || (!wokenByControl && c.gov.failing())) {
+			if wokenByControl {
+				wait = time.Second
+			} else {
+				wait = min(interval, 15*time.Second)
+			}
 			continue
 		}
 		wasFirst := firstRound
@@ -76,12 +101,22 @@ func (c *WsTransport) rawProbeLoop() {
 				c.setRawOK(idx, time.Time{})
 				c.logger.Debugf("the server does not answer raw probes: %v", err)
 				allOK, anyUnsupported = false, true
+			case errors.Is(err, errRawProbeTransient):
+				if ctx.Err() != nil {
+					return
+				}
+				c.logger.Debugf("transient raw probe failure via %s (preserving prior raw verification): %v", c.endpoints[idx].addr, err)
+				allOK = false
 			default:
 				if ctx.Err() != nil {
 					return
 				}
+				if c.rawVerified(idx) {
+					c.logger.Warnf("raw probe failed post-upgrade via %s (disabling raw flows for this endpoint): %v", c.endpoints[idx].addr, err)
+				} else {
+					c.logger.Debugf("raw probe via %s failed: %v", c.endpoints[idx].addr, err)
+				}
 				c.setRawOK(idx, time.Time{})
-				c.logger.Debugf("raw probe via %s failed: %v", c.endpoints[idx].addr, err)
 				allOK = false
 			}
 		}
@@ -163,6 +198,10 @@ func (c *WsTransport) rawVerified(idx int) bool {
 // errRawProbeUnsupported: the server does not know the probe path or message.
 var errRawProbeUnsupported = errors.New("raw probe not supported by the server")
 
+// errRawProbeTransient: a dial, pacing, or transient 429/5xx HTTP failure
+// before the probe even reached the raw-echo check.
+var errRawProbeTransient = errors.New("transient raw probe error")
+
 // isRawProbeUnsupportedHTTP reports whether err is a permanent HTTP rejection
 // indicating the server does not support the raw probe endpoint (as opposed to
 // transient 429/500/502/503/504 edge/origin errors).
@@ -207,11 +246,12 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 		var ok bool
 		releaseGov, isProbe, ok = c.gov.acquire(ctx, dialKindProbe, handlers.RawProbeTimeout)
 		if !ok {
-			return errors.New("raw probe skipped during dial backoff/pacing")
+			return fmt.Errorf("%w: skipped during dial backoff/pacing", errRawProbeTransient)
 		}
 	}
+	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
-	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
+	conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+handlers.RawProbeSuffix, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	releaseGov()
 	if err != nil {
 		if isRawProbeUnsupportedHTTP(err) {
@@ -219,11 +259,11 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 			return fmt.Errorf("%w: %v", errRawProbeUnsupported, err)
 		}
 		if ctx.Err() == nil && c.gov.isEnabled() {
-			c.gov.onFailure(time.Now(), err)
+			c.gov.onDialFailure(dialStart, time.Now(), err)
 		} else {
 			c.gov.cancelProbe(isProbe)
 		}
-		return err
+		return fmt.Errorf("%w: %v", errRawProbeTransient, err)
 	}
 	if c.gov.isEnabled() {
 		c.gov.onSuccess(time.Now(), time.Since(dialStart))

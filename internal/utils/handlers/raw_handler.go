@@ -21,6 +21,10 @@ import (
 // replay, no resume. A tunnel connection that dies takes its flow with it.
 const RawFlowPrefix = "RAW1|"
 
+// RawSpeedtestPrefix opens a raw speedtest session over an idle raw-verified
+// ws/wss tunnel connection ("RAWST|<down|up>|<seconds>").
+const RawSpeedtestPrefix = "RAWST|"
+
 // The raw probe: how a client shows the server that raw flows get through the
 // path between them (see the server's rawMode).
 const (

@@ -28,7 +28,7 @@ const moveRetry = 2 * time.Second
 // resumeLoop moves one raw flow to a fresh connection each time the one it is on
 // gets near the age at which a CDN would cut it (the rotation age, see
 // RotationPlan), so a flow outlives that limit. It runs for the life of the flow.
-func (s *WsTransport) resumeLoop(ctx context.Context, g *wsGeneration, f *handlers.RawFlow) {
+func (s *WsTransport) resumeLoop(ctx context.Context, g *wsGeneration, f *handlers.RawFlow, entry *flowSocketEntry) {
 	for {
 		due := f.CurrentBorn().Add(rotateAge(s.config.MaxConnAge))
 		for {
@@ -43,7 +43,7 @@ func (s *WsTransport) resumeLoop(ctx context.Context, g *wsGeneration, f *handle
 				return
 			case <-time.After(wait):
 			}
-			err := s.moveFlow(ctx, g, f)
+			err := s.moveFlow(ctx, g, f, entry)
 			if err == nil {
 				s.moves.Add(1)
 				break // scheduled again from the new connection's age
@@ -60,7 +60,7 @@ func (s *WsTransport) resumeLoop(ctx context.Context, g *wsGeneration, f *handle
 
 // moveFlow takes an idle connection from the pool, tells the client that it now
 // carries flow f, and runs the move on it.
-func (s *WsTransport) moveFlow(ctx context.Context, g *wsGeneration, f *handlers.RawFlow) error {
+func (s *WsTransport) moveFlow(ctx context.Context, g *wsGeneration, f *handlers.RawFlow, entry *flowSocketEntry) error {
 	tc, err := s.claimRawTunnelWithGen(ctx, g, 3*time.Second)
 	if err != nil {
 		return err
@@ -75,6 +75,12 @@ func (s *WsTransport) moveFlow(ctx context.Context, g *wsGeneration, f *handlers
 	if err != nil {
 		g.release(tc.conn)
 		return err
+	}
+	if entry != nil {
+		entry.setTunnel(raw)
+		s.clampActiveFlowSockets(entry.conns())
+	} else {
+		s.clampActiveFlowSockets(raw)
 	}
 	go func() {
 		<-f.Done()

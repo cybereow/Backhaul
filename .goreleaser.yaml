@@ -13,7 +13,7 @@ builds:
       - amd64
       - arm64
     flags:
-      - -ldflags=-s -w
+      - -ldflags=-s -w -X github.com/musix/backhaul/cmd.BuildCommit={{.Commit}}
     env:
        - CGO_ENABLED=0
 
@@ -29,7 +29,7 @@ builds:
       - amd64
     flags:
       - -tags=openssl
-      - -ldflags=-s -w
+      - -ldflags=-s -w -X github.com/musix/backhaul/cmd.BuildCommit={{.Commit}}
     env:
        - CGO_ENABLED=1
 

@@ -73,35 +73,48 @@ func attemptTcpDialer(
 			// SO_RCVBUF / SO_SNDBUF via the FORCE variants when privileged, so the
 			// configured buffer isn't silently clamped to net.core.rmem_max /
 			// wmem_max on the client's dialed legs (see setRecvBuf / setSendBuf).
+			var sockErr error
 			if SO_RCVBUF > 0 {
-				err = s.Control(func(fd uintptr) {
+				if err := s.Control(func(fd uintptr) {
 					if e := setRecvBuf(int(fd), SO_RCVBUF); e != nil {
-						err = fmt.Errorf("failed to set SO_RCVBUF: %v", e)
+						sockErr = fmt.Errorf("failed to set SO_RCVBUF: %v", e)
 					}
-				})
-			}
-			if err != nil {
-				return err
+				}); err != nil {
+					return err
+				}
+				if sockErr != nil {
+					return sockErr
+				}
 			}
 
 			if SO_SNDBUF > 0 {
-				err = s.Control(func(fd uintptr) {
+				if err := s.Control(func(fd uintptr) {
 					if e := setSendBuf(int(fd), SO_SNDBUF); e != nil {
-						err = fmt.Errorf("failed to set SO_SNDBUF: %v", e)
+						sockErr = fmt.Errorf("failed to set SO_SNDBUF: %v", e)
 					}
-				})
+				}); err != nil {
+					return err
+				}
+				if sockErr != nil {
+					return sockErr
+				}
 			}
 
 			// Set MSS (Maximum Segment Size)
 			if mss > 0 {
-				err = s.Control(func(fd uintptr) {
-					if err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, mss); err != nil {
-						err = fmt.Errorf("failed to set MSS: %v", err)
+				if err := s.Control(func(fd uintptr) {
+					if e := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, mss); e != nil {
+						sockErr = fmt.Errorf("failed to set MSS: %v", e)
 					}
-				})
+				}); err != nil {
+					return err
+				}
+				if sockErr != nil {
+					return sockErr
+				}
 			}
 
-			return err
+			return nil
 
 		},
 		Timeout:         timeout, // Set the connection timeout
@@ -140,8 +153,8 @@ func attemptTcpDialer(
 		var cancel context.CancelFunc
 		if len(candidates) > 1 && timeout > 0 {
 			perTry := min(timeout/time.Duration(len(candidates)), 2*time.Second)
-			if perTry < 500*time.Millisecond {
-				perTry = min(timeout, 500*time.Millisecond)
+			if perTry < 1500*time.Millisecond {
+				perTry = min(timeout, 1500*time.Millisecond)
 			}
 			dialCtx, cancel = context.WithTimeout(ctx, perTry)
 		}

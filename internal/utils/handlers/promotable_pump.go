@@ -85,7 +85,9 @@ type PumpSwapper struct {
 	holdReleased     bool          // HoldReleasedTunnels
 	rawOffload       bool          // EnableRawSpliceOffload
 	rawOffloadMinWin int           // test override; 0 uses rawOffloadMinWindows
+	rawOffloadReq    atomic.Bool   // explicit request to switch send side to raw/splice
 	rawOffloaded     atomic.Bool   // true once either direction switched to unframed raw/splice
+	upRawSwitched    bool          // guarded by mu; true once upload pump committed to raw/splice
 	baselineUpBps    atomic.Uint64 // max observed single-leg upload bytes/sec before offload
 	baselineDlBps    atomic.Uint64 // max observed single-leg download bytes/sec before offload
 	onRawOffload     func()        // invoked once when either direction offloads to raw/splice
@@ -425,6 +427,19 @@ func (p *PumpSwapper) OnBulkTrigger(fn func() bool) {
 // windows fall back to single-leg rawOffload.
 func (p *PumpSwapper) ClearBulkTrigger() {
 	p.onBulkTrigger.Store(nil)
+}
+
+// RequestRawOffload clears any bulk trigger and asks the upload pump to switch
+// its send side to unframed raw/splice immediately (even if idle in app.Read),
+// so the peer mirrors the switch on its send side as well.
+func (p *PumpSwapper) RequestRawOffload() {
+	p.ClearBulkTrigger()
+	p.mu.Lock()
+	if p.rawOffload && !p.aborted && !p.suspended && !p.freezeReq && !p.frozen && !p.installed && !p.upEnded && !p.upRawSwitched {
+		p.rawOffloadReq.Store(true)
+		_ = p.app.SetReadDeadline(time.Now())
+	}
+	p.mu.Unlock()
 }
 
 // RawOffloaded reports whether the flow has offloaded to unframed raw/splice.
@@ -953,52 +968,58 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 							p.Abort()
 							return
 						}
-						if werr == nil && p.rawOffload {
-							now := time.Now()
-							if winStart.IsZero() {
-								winStart = now
-							} else if el := now.Sub(winStart); el > rawOffloadWindow {
-								if el > 0 && winBytes > 0 {
-									rate := uint64(winBytes) * uint64(time.Second) / uint64(el)
-									for {
-										cur := p.baselineUpBps.Load()
-										if rate <= cur || p.baselineUpBps.CompareAndSwap(cur, rate) {
-											break
+						if werr == nil {
+							var switchBulk bool
+							if p.rawOffload {
+								now := time.Now()
+								if winStart.IsZero() {
+									winStart = now
+								} else if el := now.Sub(winStart); el > rawOffloadWindow {
+									if el > 0 && winBytes > 0 {
+										rate := uint64(winBytes) * uint64(time.Second) / uint64(el)
+										for {
+											cur := p.baselineUpBps.Load()
+											if rate <= cur || p.baselineUpBps.CompareAndSwap(cur, rate) {
+												break
+											}
 										}
 									}
-								}
-								if winBytes >= rawOffloadBytes {
-									consecutiveBulkWindows++
-								} else {
-									consecutiveBulkWindows = 0
-								}
-								if winBytes >= stripeBulkBytes {
-									bulkConsecWindows++
-								} else {
-									bulkConsecWindows = 0
-								}
-								winStart = now
-								winBytes = 0
-							}
-							winBytes += n
-							sustainedBulk := consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes
-							fastStripeBulk := consecutiveBulkWindows >= min(minBulkWindows, 2)-1 && winBytes >= rawOffloadBytes
-							throttledStripeBulk := bulkConsecWindows >= minBulkWindows-1 && winBytes >= stripeBulkBytes
-							if (fastStripeBulk || throttledStripeBulk) && !p.rawOffloaded.Load() {
-								if fnPtr := p.onBulkTrigger.Load(); fnPtr != nil && *fnPtr != nil && (*fnPtr)() {
-									consecutiveBulkWindows = 0
-									bulkConsecWindows = 0
-									winBytes = 0
+									if winBytes >= rawOffloadBytes {
+										consecutiveBulkWindows++
+									} else {
+										consecutiveBulkWindows = 0
+									}
+									if winBytes >= stripeBulkBytes {
+										bulkConsecWindows++
+									} else {
+										bulkConsecWindows = 0
+									}
 									winStart = now
-									continue
+									winBytes = 0
 								}
+								winBytes += n
+								sustainedBulk := consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes
+								fastStripeBulk := consecutiveBulkWindows >= min(minBulkWindows, 2)-1 && winBytes >= rawOffloadBytes
+								throttledStripeBulk := bulkConsecWindows >= minBulkWindows-1 && winBytes >= stripeBulkBytes
+								if (fastStripeBulk || throttledStripeBulk) && !p.rawOffloaded.Load() {
+									if fnPtr := p.onBulkTrigger.Load(); fnPtr != nil && *fnPtr != nil && (*fnPtr)() {
+										consecutiveBulkWindows = 0
+										bulkConsecWindows = 0
+										winBytes = 0
+										winStart = now
+										continue
+									}
+								}
+								switchBulk = ringSaturated || sustainedBulk
 							}
-							if p.rawOffloaded.Load() || ringSaturated || sustainedBulk {
+							if p.rawOffloaded.Load() || p.rawOffloadReq.Load() || switchBulk {
 								if hc, ok := dst.(*halfCloseConn); ok {
 									p.mu.Lock()
-									canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded
+									canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded && !p.upRawSwitched
 									var onOffload func()
 									if canSwitch {
+										p.upRawSwitched = true
+										_ = app.SetReadDeadline(time.Time{})
 										onOffload = p.markRawOffloadedLocked()
 									}
 									p.mu.Unlock()
@@ -1060,9 +1081,35 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 				break run
 			}
 			if srcErr != nil && isTimeout(srcErr) {
-				// A wakeup whose freeze was withdrawn: not an application error.
+				// A wakeup whose freeze was withdrawn or raw offload requested: not an application error.
 				_ = app.SetReadDeadline(time.Time{})
 				srcErr = nil
+			}
+			if pend == 0 && srcErr == nil && (p.rawOffloadReq.Load() || p.rawOffloaded.Load()) {
+				canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded && !p.upRawSwitched
+				if hc, ok := dst.(*halfCloseConn); canSwitch && ok {
+					p.upRawSwitched = true
+					_ = app.SetReadDeadline(time.Time{})
+					onOffload := p.markRawOffloadedLocked()
+					p.mu.Unlock()
+					if onOffload != nil {
+						onOffload()
+					}
+					rawTunnel, swErr := hc.SwitchSendToRaw()
+					if swErr != nil {
+						p.Abort()
+						return
+					}
+					dstRaw := unwrapRawWriteConn(rawTunnel)
+					pre, srcApp := unwrapRawReadConn(app)
+					if p.spliceRemainder(dstRaw, srcApp, pre, &p.upBytes, usage, remotePort, sniffer) {
+						p.mu.Lock()
+						p.upEnded = true
+						p.checkParkedLocked()
+						p.mu.Unlock()
+					}
+					return
+				}
 			}
 			if pend > 0 {
 				// The freeze that interrupted the send was withdrawn: send it now.
@@ -1295,6 +1342,9 @@ dl:
 			case !installed && errors.Is(err, ErrHalfCloseRawSwitch):
 				p.mu.Lock()
 				onOffload := p.markRawOffloadedLocked()
+				if !p.upEnded && !p.aborted && !p.upRawSwitched {
+					_ = p.app.SetReadDeadline(time.Now())
+				}
 				p.mu.Unlock()
 				if onOffload != nil {
 					onOffload()

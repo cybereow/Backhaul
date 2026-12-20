@@ -483,7 +483,7 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 		}
 		nTarget := s.reserveStripeLegs(s.config.RawStripe)
 		if nTarget < 2 {
-			f.sw.ClearBulkTrigger()
+			f.sw.RequestRawOffload()
 			return
 		}
 		reserved := int32(nTarget)

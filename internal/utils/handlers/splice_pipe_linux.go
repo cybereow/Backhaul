@@ -65,6 +65,9 @@ func DynamicStripeChunkCap() int {
 }
 
 func newSplicePipe(requestedCap int) (*splicePipe, error) {
+	if !splicePipeUsable() {
+		return nil, errSpliceUnsupported
+	}
 	var fds [2]int
 	if err := unix.Pipe2(fds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
 		return nil, err

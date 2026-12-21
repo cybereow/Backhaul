@@ -896,7 +896,7 @@ func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
 				if length > 0 {
 					var n int64
 					var err error
-					if p.appWrtTCP != nil {
+					if p.appWrtTCP != nil && splicePipeUsable() {
 						if srcTCP := unwrapTCPConn(l.conn); srcTCP != nil {
 							n, err = io.CopyN(p.appWrtTCP, srcTCP, int64(length))
 						} else {

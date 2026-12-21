@@ -24,3 +24,7 @@ func ActiveNativeSpliceSlots() int64 {
 func KernelPipeMaxSize() int {
 	return 0
 }
+
+func splicePipeUsable() bool {
+	return false
+}

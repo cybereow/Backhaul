@@ -395,6 +395,17 @@ func (p *SpliceStripePump) pushReady(l *stripeLeg) {
 	p.readyMu.Unlock()
 }
 
+// Keep the slow-path penalty ahead of pacing eligibility and ECT.
+func preferStripeLeg(bestFull, full bool, bestECT, ect float64, faster bool, penalty float64) bool {
+	if (bestECT >= penalty) != (ect >= penalty) {
+		return ect < penalty
+	}
+	if bestFull != full {
+		return !full
+	}
+	return faster
+}
+
 func (p *SpliceStripePump) runAppReader() {
 	defer p.wg.Done()
 	var nextSeq uint64
@@ -469,6 +480,7 @@ func (p *SpliceStripePump) runAppReader() {
 			var bestNotSentCap uint64
 			bestChunk := p.chunkCap
 			bestOK := false
+			bestFull := false
 			preferSingleHot := p.activeSendLimit.Load() == 1
 			for i, l := range p.ready {
 				m := metas[i]
@@ -527,7 +539,11 @@ func (p *SpliceStripePump) runAppReader() {
 					}
 				}
 				tieBreakHot := preferSingleHot && ectNs == bestECT && !m.wan && l.id < p.ready[bestIdx].id
-				if i == 0 || ectNs < bestECT || tieBreakHot || (ectNs == bestECT && m.wan && bestOK && bestTP.RTT >= 5*time.Millisecond && m.tp.RTT < bestTP.RTT) {
+				// Do not sleep on a paced leg if another healthy leg can send now.
+				full := !forEOF && m.wan && uint64(m.tp.NotSent) >= notSentCap
+				faster := ectNs < bestECT || tieBreakHot || (ectNs == bestECT && m.wan && bestOK && bestTP.RTT >= 5*time.Millisecond && m.tp.RTT < bestTP.RTT)
+				if i == 0 || preferStripeLeg(bestFull, full, bestECT, ectNs, faster, slowPenaltyNs) {
+					bestFull = full
 					bestIdx = i
 					bestECT = ectNs
 					bestTP = m.tp
@@ -682,6 +698,7 @@ func (p *SpliceStripePump) sendControlFrame(l *stripeLeg, ctrlSeq uint64) error 
 }
 
 func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
+	var hdr [stripeHdrLen]byte
 	defer p.wg.Done()
 	defer func() {
 		if l.pipe != nil {
@@ -767,8 +784,8 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 			return
 		}
 
-		var hdr [stripeHdrLen]byte
 		if job.eof {
+			clear(hdr[:])
 			hdr[0] = stripeFlagEOF
 			binary.BigEndian.PutUint64(hdr[1:9], job.seq)
 			if err := writeFullRaw(l.conn, hdr[:]); err != nil {

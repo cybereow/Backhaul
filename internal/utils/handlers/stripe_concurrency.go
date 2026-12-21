@@ -69,13 +69,15 @@ func (c *sendConcurrencyController) observe(curBps uint64, availLegs int) (newLi
 				changed = true
 			}
 		} else if k < c.prevK {
-			if curBps >= c.prevBps {
+			// Do not lock in a smaller window just because demand stayed flat.
+			c.stableTicks = 0
+			c.degradedTicks = 0
+			c.scaleBlocked = true
+			if gain {
 				c.curLimit = k
 				c.bestK = k
 				c.bestBps = curBps
-				c.scaleBlocked = true
-				c.stableTicks = 0
-			} else if curBps*20 < c.prevBps*19 {
+			} else {
 				c.curLimit = c.prevK
 				changed = true
 			}
@@ -87,6 +89,28 @@ func (c *sendConcurrencyController) observe(curBps uint64, availLegs int) (newLi
 		c.bestBps = curBps
 		c.bestK = k
 		c.degradedTicks = 0
+	}
+
+	// A historical peak can be unreachable with one leg. Always re-test
+	// after a bounded number of active samples, even below that peak.
+	// Also leave a cooldown after an unsuccessful reduction.
+	if c.scaleBlocked {
+		if c.stableTicks < c.reprobeTicks {
+			c.stableTicks++
+			if c.stableTicks == c.reprobeTicks {
+				c.scaleBlocked = false
+				c.stableTicks = 0
+			}
+			return c.curLimit, false, false
+		}
+		c.scaleBlocked = false
+		c.stableTicks = 0
+	}
+	if c.curLimit > 0 && k < availLegs && k == 1 {
+		c.prevK, c.prevBps = k, curBps
+		c.curLimit = k + 1
+		c.probePending = true
+		return c.curLimit, false, true
 	}
 
 	ref := c.bestBps
@@ -116,23 +140,15 @@ func (c *sendConcurrencyController) observe(curBps uint64, availLegs int) (newLi
 	}
 
 	c.degradedTicks = 0
-	if !c.scaleBlocked {
-		if c.curLimit > 0 && c.curLimit < availLegs {
-			c.prevK = k
-			c.prevBps = curBps
-			c.curLimit = k + 1
-			c.probePending = true
-			return c.curLimit, false, true
-		}
-		if k == availLegs {
-			return c.curLimit, true, false
-		}
-	} else {
-		c.stableTicks++
-		if c.stableTicks >= c.reprobeTicks {
-			c.scaleBlocked = false
-			c.stableTicks = 0
-		}
+	if c.curLimit > 0 && k < availLegs {
+		c.prevK = k
+		c.prevBps = curBps
+		c.curLimit = k + 1
+		c.probePending = true
+		return c.curLimit, false, true
+	}
+	if k == availLegs {
+		return c.curLimit, true, false
 	}
 	return c.curLimit, false, false
 }

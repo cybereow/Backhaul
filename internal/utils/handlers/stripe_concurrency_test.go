@@ -117,3 +117,49 @@ func TestSendConcurrencyControllerAsymmetricDirections(t *testing.T) {
 		t.Fatalf("UL direction: got lim=%d allow=%v changed=%v, want 0/true/false", ulLim, ulAllow, ulChanged)
 	}
 }
+
+func TestSendConcurrencyControllerRecoveryBelowOldPeak(t *testing.T) {
+	c := newSendConcurrencyController(9 << 20)
+	for _, speed := range []uint64{9, 1, 1, 2} {
+		c.observe(speed<<20, 2)
+	}
+	if c.curLimit != 1 {
+		t.Fatal("expected reduced parallelism after successful down-probe")
+	}
+	// One leg remains faster than the dip but below the historical peak.
+	for i := 0; i <= defaultReprobeTicks; i++ {
+		lim, _, changed := c.observe(2<<20, 2)
+		if changed && lim == 2 {
+			if lim, _, changed = c.observe(5<<20, 2); changed || lim != 2 {
+				t.Fatal("failed to keep recovered leg")
+			}
+			return
+		}
+	}
+	t.Fatal("stuck on one leg below prior baseline")
+}
+
+func TestSendConcurrencyControllerFlatProbe(t *testing.T) {
+	c := newSendConcurrencyController(0)
+	for _, speed := range []uint64{9, 1, 1, 1} {
+		c.observe(speed<<20, 2)
+	}
+	if c.curLimit != 2 {
+		t.Fatalf("flat rate should restore both legs, got %d", c.curLimit)
+	}
+}
+
+func TestPreferStripeLegPacing(t *testing.T) {
+	if !preferStripeLeg(true, false, 10, 20, false, 100) {
+		t.Fatal("slept despite a ready sibling")
+	}
+	if preferStripeLeg(false, true, 20, 10, true, 100) {
+		t.Fatal("picked full queue")
+	}
+	if preferStripeLeg(true, false, 10, 120, false, 100) {
+		t.Fatal("ignored slow-leg penalty")
+	}
+	if !preferStripeLeg(false, false, 20, 10, true, 100) {
+		t.Fatal("ignored ECT")
+	}
+}

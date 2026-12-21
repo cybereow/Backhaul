@@ -56,7 +56,8 @@ type WsTransport struct {
 	// connection. They are independent of the control channel, so they are what
 	// a missing control channel must not tear down.
 	activeFlows   int32
-	bulkFlows     atomic.Int32
+	bulkFlows        atomic.Int32
+	activeStripeLegs atomic.Int32
 	fallbackProxy http.Handler
 	// rawOKAt / rawBadAt are the times (UnixNano) of the last probe that showed
 	// raw flows get through, and of the last that showed they do not; rawCaps is
@@ -110,6 +111,8 @@ type WsConfig struct {
 	ResumeWindow  time.Duration // how long a resumable raw flow waits for a fresh tunnel after an unannounced drop (0 = default 30s, <0 = off)
 	Raw           bool          // use raw flows (see handlers.RawFlowPrefix) while the path is verified to carry them; framed otherwise
 	RawReplay     string        // "auto" (default), "always", or "off"
+	RawStripe     int           // 0/1 = disabled; >= 2 = zero-copy splice(2) chunked striping across up to RawStripe legs
+	RawSplitDir   bool          // decouple upload & download onto separate half-duplex raw legs
 	RawProbeTTL   time.Duration // how long a successful probe is trusted (0 = default)
 	Speedtest     bool          // expose token-gated <path>/speedtest endpoint for raw ws/wss
 	SO_RCVBUF     int
@@ -234,6 +237,7 @@ func (s *WsTransport) Restart() {
 	s.config.TunnelStatus = ""
 	atomic.StoreInt32(&s.activeFlows, 0)
 	s.bulkFlows.Store(0)
+	s.activeStripeLegs.Store(0)
 	s.memWatchStarted.Store(false)
 	s.framedFallbackWarned.Store(false)
 
@@ -538,7 +542,7 @@ func (s *WsTransport) clampContainerConn(c net.Conn, rcvClamp, sendLowat int, us
 	if c == nil {
 		return
 	}
-	if s.memLimit > 0 && used <= s.memLimit*3/4 {
+	if s.memLimit > 0 && used > s.memLimit/2 && used <= s.memLimit*3/4 {
 		localBuf := proclimits.SocketBufferCap() / 4
 		if localBuf < 64<<10 {
 			localBuf = 64 << 10
@@ -650,6 +654,31 @@ func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
 		return
 	}
 	for _, c := range conns {
+		s.clampContainerConn(c, rcvClamp, sendLowat, used)
+	}
+}
+
+func (s *WsTransport) clampStripeFlowSockets(conns ...net.Conn) {
+	rcvClamp, sendLowat, used := s.computeSocketBudget(false)
+	if rcvClamp <= 0 && sendLowat <= 0 {
+		return
+	}
+	stripeBuf := max(proclimits.SocketBufferCap()/2, 4*handlers.DynamicStripeChunkCap())
+	if rcvClamp > 0 && stripeBuf > rcvClamp {
+		stripeBuf = rcvClamp
+	}
+	for _, c := range conns {
+		if c == nil {
+			continue
+		}
+		if s.memLimit > 0 && used > s.memLimit/2 && used <= s.memLimit*3/4 {
+			if rtt, applied := network.ClampLowRTTContainerSocket(c, stripeBuf, 10*time.Millisecond); applied {
+				if s.lowRTTLogged.CompareAndSwap(false, true) {
+					s.logger.Infof("container low-RTT stripe path detected (rtt=%v): bounding per-leg SO_RCVBUF/SO_SNDBUF to %d KB", rtt, stripeBuf>>10)
+				}
+				continue
+			}
+		}
 		s.clampContainerConn(c, rcvClamp, sendLowat, used)
 	}
 }

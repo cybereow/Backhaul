@@ -14,18 +14,23 @@ import (
 	"time"
 
 	"github.com/musix/backhaul/internal/utils/proclimits"
+	"golang.org/x/sys/unix"
 )
 
 var (
-	pipeMaxOnce     sync.Once
-	pipeMaxSize     int
-	pipeSoftOnce    sync.Once
-	pipeSoftLimit   int64
-	spliceSlotOnce  sync.Once
-	spliceSlotLimit int64
+	pipeMaxOnce       sync.Once
+	pipeMaxSize       int
+	pipeSoftOnce      sync.Once
+	pipeSoftLimit     int64
+	spliceSlotOnce    sync.Once
+	spliceSlotLimit   int64
+	spliceUsableOnce  sync.Once
+	spliceUsableVal   bool
+	spliceProbedBytes int
 
-	activeSpliceSlots atomic.Int64
-	testSpliceSlotCap atomic.Int64 // 0 in production
+	activeSpliceSlots    atomic.Int64
+	testSpliceSlotCap    atomic.Int64 // 0 in production
+	testSplicePipeUsable atomic.Int32 // 0 = auto, 1 = force true, -1 = force false
 
 	idleReadBufSize  = os.Getpagesize()
 	promoteThreshold = int64(os.Getpagesize() * 16)
@@ -85,6 +90,47 @@ func KernelPipeMaxSize() int {
 	return kernelPipeMaxSize()
 }
 
+// minSplicePipeSize is the page-derived floor (8 pages = 32 KiB on 4 KiB-page
+// Linux) below which TCP-to-TCP splice(2) loses to pooled 64 KiB read/write
+// due to per-chunk pipe locking and syscall overhead.
+func minSplicePipeSize() int {
+	return os.Getpagesize() * 8
+}
+
+// probeSplicePipe tests once whether an unprivileged pipe can be sized to at
+// least minSplicePipeSize(). On restricted containers where F_SETPIPE_SZ fails
+// with EPERM and the default pipe is tiny (e.g. 8 KiB), splice(2) is disabled
+// globally in favor of pooled 64 KiB read/write.
+func probeSplicePipe() (usable bool, actual int) {
+	spliceUsableOnce.Do(func() {
+		minBytes := minSplicePipeSize()
+		var fds [2]int
+		if err := unix.Pipe2(fds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+			return
+		}
+		defer unix.Close(fds[0])
+		defer unix.Close(fds[1])
+		if v, err := unix.FcntlInt(uintptr(fds[0]), unix.F_SETPIPE_SZ, minBytes); err == nil && v > 0 {
+			spliceProbedBytes = v
+		} else if v, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETPIPE_SZ, 0); err == nil && v > 0 {
+			spliceProbedBytes = v
+		}
+		spliceUsableVal = spliceProbedBytes >= minBytes
+	})
+	return spliceUsableVal, spliceProbedBytes
+}
+
+func splicePipeUsable() bool {
+	switch testSplicePipeUsable.Load() {
+	case 1:
+		return true
+	case -1:
+		return false
+	}
+	usable, _ := probeSplicePipe()
+	return usable
+}
+
 // maxNativeSpliceSlots derives the maximum number of concurrent native
 // internal/poll.Splice operations allowed so Go's splicePipePool stays well
 // below fs.pipe-user-pages-soft (50% headroom) and container memory (25%).
@@ -138,13 +184,19 @@ func ActiveNativeSpliceSlots() int64 {
 	return activeSpliceSlots.Load()
 }
 
+func pooledCopyNoSplice(dst, src net.Conn) (int64, error) {
+	bufPtr := copyBufferPool.Get().(*[]byte)
+	defer copyBufferPool.Put(bufPtr)
+	return io.CopyBuffer(onlyWriter{dst}, onlyReader{src}, *bufPtr)
+}
+
 func pooledCopyNChunk(dst, src net.Conn, n int64) (written int64, eof bool, err error) {
 	if n <= 0 {
 		return 0, false, nil
 	}
 	bufPtr := copyBufferPool.Get().(*[]byte)
 	defer copyBufferPool.Put(bufPtr)
-	written, err = io.CopyBuffer(dst, io.LimitReader(src, n), *bufPtr)
+	written, err = io.CopyBuffer(onlyWriter{dst}, io.LimitReader(src, n), *bufPtr)
 	if written < n && err == nil {
 		return written, true, nil
 	}
@@ -155,9 +207,18 @@ func pooledCopyNChunk(dst, src net.Conn, n int64) (written int64, eof bool, err 
 // 1-page read/write loop, promotes active bulk flows (>= 16 pages) to 100%
 // native Go stdlib io.CopyN (internal/poll.Splice) under a kernel-derived
 // slot cap, and reclaims idle slots back to zero pipes after spliceIdleTimeout.
+// When the host container restricts pipes below minSplicePipeSize(), it stays
+// strictly on pooled 64 KiB read/write without triggering splice(2).
 func copyTCPNativeSplice(dst, src *net.TCPConn, limit int64, pauseReq *atomic.Bool) (int64, error) {
 	if limit == 0 {
 		return 0, nil
+	}
+	if !splicePipeUsable() {
+		if limit < 0 {
+			return pooledCopyNoSplice(dst, src)
+		}
+		nw, _, err := pooledCopyNChunk(dst, src, limit)
+		return nw, err
 	}
 	var (
 		total     int64

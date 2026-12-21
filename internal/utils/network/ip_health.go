@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"math"
 	"net"
 	"sort"
@@ -8,6 +9,37 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// DialDirection biases multi-IP selection toward IPs that perform best for
+// the intended traffic direction (upload vs download) on asymmetric edges.
+type DialDirection uint8
+
+const (
+	DirAny DialDirection = iota
+	DirUpload
+	DirDownload
+)
+
+type dialDirectionKey struct{}
+
+// WithDialDirection attaches a DialDirection hint to ctx for TcpDialer.
+func WithDialDirection(ctx context.Context, dir DialDirection) context.Context {
+	if ctx == nil || dir == DirAny {
+		return ctx
+	}
+	return context.WithValue(ctx, dialDirectionKey{}, dir)
+}
+
+// DialDirectionFromContext extracts any DialDirection hint from ctx.
+func DialDirectionFromContext(ctx context.Context) DialDirection {
+	if ctx == nil {
+		return DirAny
+	}
+	if d, ok := ctx.Value(dialDirectionKey{}).(DialDirection); ok {
+		return d
+	}
+	return DirAny
+}
 
 type ipHealthEntry struct {
 	failures      int
@@ -18,6 +50,12 @@ type ipHealthEntry struct {
 	rttEWMA       float64
 	jitterEWMA    float64
 	samples       int
+	upLossEWMA    float64
+	downLossEWMA  float64
+	upRateEWMA    float64
+	downRateEWMA  float64
+	upSamples     int
+	downSamples   int
 	lastSample    time.Time
 }
 
@@ -40,6 +78,10 @@ var defaultIPHealth = newIPHealthTracker()
 // Cooled-down IPs are excluded whenever at least one healthy IP exists; if all
 // IPs are in cooldown, only the single IP whose cooldown expires soonest is returned.
 func (t *ipHealthTracker) orderIPs(ips []net.IPAddr, now time.Time) []net.IPAddr {
+	return t.orderIPsForDir(ips, DirAny, now)
+}
+
+func (t *ipHealthTracker) orderIPsForDir(ips []net.IPAddr, dir DialDirection, now time.Time) []net.IPAddr {
 	seen := make(map[string]struct{}, len(ips))
 	dedup := make([]net.IPAddr, 0, len(ips))
 	for _, ip := range ips {
@@ -76,7 +118,7 @@ func (t *ipHealthTracker) orderIPs(ips []net.IPAddr, now time.Time) []net.IPAddr
 			return healthy
 		}
 		seq := t.rr.Add(1)
-		if t.preferHealthyOrder(healthy, now, seq) {
+		if t.preferHealthyOrderForDir(healthy, dir, now, seq) {
 			return healthy
 		}
 		off := int(seq % uint64(len(healthy)))
@@ -141,10 +183,15 @@ const (
 	tcpHealthLossHalfLife   = 120.0 // seconds
 	tcpHealthLossSpreadMin  = 0.02  // 2% combined loss+dial-fail difference triggers preference
 	tcpHealthLatRatioMin    = 1.5   // 50% effective latency difference triggers preference
+	tcpHealthRateRatioMin   = 1.5   // 50% directional throughput difference triggers preference
 	tcpHealthExploreModulus = 4
 )
 
 func (t *ipHealthTracker) recordTCPPath(ip string, p TCPPath, now time.Time) {
+	t.recordTCPPathDir(ip, p, DirAny, now)
+}
+
+func (t *ipHealthTracker) recordTCPPathDir(ip string, p TCPPath, dir DialDirection, now time.Time) {
 	if p.DataSegsOut < tcpHealthMinSegs {
 		return
 	}
@@ -154,6 +201,22 @@ func (t *ipHealthTracker) recordTCPPath(ip string, p TCPPath, now time.Time) {
 	}
 	rtt := p.RTT.Seconds()
 	jitter := p.RTTVar.Seconds()
+
+	if dir == DirAny {
+		if p.BytesAcked >= 2*p.BytesRecv && p.BytesAcked >= 32<<10 {
+			dir = DirUpload
+		} else if p.BytesRecv >= 2*p.BytesAcked && p.BytesRecv >= 32<<10 {
+			dir = DirDownload
+		}
+	}
+	rate := float64(p.DeliveryRate)
+	if rate <= 0 && p.Busy > 0 {
+		if dir == DirDownload && p.BytesRecv > 0 {
+			rate = float64(p.BytesRecv) / p.Busy.Seconds()
+		} else if p.BytesAcked > 0 {
+			rate = float64(p.BytesAcked) / p.Busy.Seconds()
+		}
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -172,41 +235,96 @@ func (t *ipHealthTracker) recordTCPPath(ip string, p TCPPath, now time.Time) {
 		e.jitterEWMA = tcpHealthAlpha*jitter + (1-tcpHealthAlpha)*e.jitterEWMA
 	}
 	e.samples++
+	switch dir {
+	case DirUpload:
+		if e.upSamples == 0 {
+			e.upLossEWMA = loss
+			e.upRateEWMA = rate
+		} else {
+			e.upLossEWMA = tcpHealthAlpha*loss + (1-tcpHealthAlpha)*e.upLossEWMA
+			if rate > 0 {
+				if e.upRateEWMA <= 0 {
+					e.upRateEWMA = rate
+				} else {
+					e.upRateEWMA = tcpHealthAlpha*rate + (1-tcpHealthAlpha)*e.upRateEWMA
+				}
+			}
+		}
+		e.upSamples++
+	case DirDownload:
+		if e.downSamples == 0 {
+			e.downLossEWMA = loss
+			e.downRateEWMA = rate
+		} else {
+			e.downLossEWMA = tcpHealthAlpha*loss + (1-tcpHealthAlpha)*e.downLossEWMA
+			if rate > 0 {
+				if e.downRateEWMA <= 0 {
+					e.downRateEWMA = rate
+				} else {
+					e.downRateEWMA = tcpHealthAlpha*rate + (1-tcpHealthAlpha)*e.downRateEWMA
+				}
+			}
+		}
+		e.downSamples++
+	}
 	e.lastSample = now
 }
 
-func (e *ipHealthEntry) effectiveMetrics(now time.Time) (score, lat float64) {
+func (e *ipHealthEntry) effectiveMetricsForDir(dir DialDirection, now time.Time) (score, lat, rate float64, sampled, rateSampled bool) {
 	if e == nil || (e.samples == 0 && e.dialSamples == 0) {
-		return 0, 0
+		return 0, 0, 0, false, false
 	}
 	elapsed := now.Sub(e.lastSample).Seconds()
 	if elapsed < 0 {
 		elapsed = 0
 	}
 	decay := math.Pow(0.5, elapsed/tcpHealthLossHalfLife)
-	score = (e.lossEWMA + e.dialFailEWMA) * decay
+	baseLoss := e.lossEWMA
+	sampled = e.samples > 0
+	switch dir {
+	case DirUpload:
+		if e.upSamples > 0 {
+			baseLoss = e.upLossEWMA
+			rate = e.upRateEWMA
+			rateSampled = rate > 0
+		}
+	case DirDownload:
+		if e.downSamples > 0 {
+			baseLoss = e.downLossEWMA
+			rate = e.downRateEWMA
+			rateSampled = rate > 0
+		}
+	}
+	score = (baseLoss + e.dialFailEWMA) * decay
 	lat = e.rttEWMA + 2*e.jitterEWMA
-	return score, lat
+	return score, lat, rate, sampled, rateSampled
 }
 
 func (t *ipHealthTracker) preferHealthyOrder(healthy []net.IPAddr, now time.Time, seq uint64) bool {
+	return t.preferHealthyOrderForDir(healthy, DirAny, now, seq)
+}
+
+func (t *ipHealthTracker) preferHealthyOrderForDir(healthy []net.IPAddr, dir DialDirection, now time.Time, seq uint64) bool {
 	type scoredIP struct {
-		ip      net.IPAddr
-		loss    float64
-		lat     float64
-		sampled bool
+		ip          net.IPAddr
+		loss        float64
+		lat         float64
+		rate        float64
+		sampled     bool
+		rateSampled bool
 	}
 	scored := make([]scoredIP, len(healthy))
 	minLoss, maxLoss := math.Inf(1), 0.0
 	minLat, maxLat := math.Inf(1), 0.0
+	minRate, maxRate := math.Inf(1), 0.0
 	sampledCount := 0
+	rateSampledCount := 0
 
 	t.mu.Lock()
 	for i, ip := range healthy {
 		e := t.entries[ip.String()]
-		loss, lat := e.effectiveMetrics(now)
-		hasSample := e != nil && e.samples > 0
-		scored[i] = scoredIP{ip: ip, loss: loss, lat: lat, sampled: hasSample}
+		loss, lat, rate, hasSample, hasRate := e.effectiveMetricsForDir(dir, now)
+		scored[i] = scoredIP{ip: ip, loss: loss, lat: lat, rate: rate, sampled: hasSample, rateSampled: hasRate}
 		if loss < minLoss {
 			minLoss = loss
 		}
@@ -222,21 +340,49 @@ func (t *ipHealthTracker) preferHealthyOrder(healthy []net.IPAddr, now time.Time
 				maxLat = lat
 			}
 		}
+		if hasRate && rate > 0 {
+			rateSampledCount++
+			if rate < minRate {
+				minRate = rate
+			}
+			if rate > maxRate {
+				maxRate = rate
+			}
+		}
 	}
 	t.mu.Unlock()
 
 	lossGap := maxLoss - minLoss >= tcpHealthLossSpreadMin
 	latGap := sampledCount == len(healthy) && minLat > 0 && maxLat > minLat*tcpHealthLatRatioMin
-	if !lossGap && !latGap {
+	rateGap := dir != DirAny && rateSampledCount == len(healthy) && minRate > 0 && maxRate >= minRate*tcpHealthRateRatioMin
+	if !lossGap && !latGap && !rateGap {
 		return false
+	}
+
+	sortScored := func() {
+		sort.SliceStable(scored, func(i, j int) bool {
+			if math.Abs(scored[i].loss-scored[j].loss) >= 1e-6 {
+				return scored[i].loss < scored[j].loss
+			}
+			if dir != DirAny && scored[i].rateSampled && scored[j].rateSampled {
+				hi, lo := scored[i].rate, scored[j].rate
+				if hi < lo {
+					hi, lo = lo, hi
+				}
+				if lo > 0 && hi >= lo*1.2 {
+					return scored[i].rate > scored[j].rate
+				}
+			}
+			if scored[i].sampled != scored[j].sampled {
+				return !scored[i].sampled // unsampled IPs stay eligible ahead of worse sampled ones
+			}
+			return scored[i].lat < scored[j].lat
+		})
 	}
 
 	// Periodically probe secondary IPs so recovered paths can regain traffic.
 	if seq%tcpHealthExploreModulus == 0 {
-		// Pick a non-best candidate deterministically across exploration turns.
-		sort.SliceStable(scored, func(i, j int) bool {
-			return scored[i].loss < scored[j].loss
-		})
+		sortScored()
 		probeIdx := 1 + int((seq/tcpHealthExploreModulus-1)%uint64(len(scored)-1))
 		healthy[0] = scored[probeIdx].ip
 		outIdx := 1
@@ -250,15 +396,7 @@ func (t *ipHealthTracker) preferHealthyOrder(healthy []net.IPAddr, now time.Time
 		return true
 	}
 
-	sort.SliceStable(scored, func(i, j int) bool {
-		if math.Abs(scored[i].loss-scored[j].loss) >= 1e-6 {
-			return scored[i].loss < scored[j].loss
-		}
-		if scored[i].sampled != scored[j].sampled {
-			return !scored[i].sampled // unsampled IPs stay eligible ahead of worse sampled ones
-		}
-		return scored[i].lat < scored[j].lat
-	})
+	sortScored()
 	for i := range scored {
 		healthy[i] = scored[i].ip
 	}
@@ -268,6 +406,12 @@ func (t *ipHealthTracker) preferHealthyOrder(healthy []net.IPAddr, now time.Time
 // RecordConnTCPHealth samples kernel TCP_INFO from c before it closes and
 // updates defaultIPHealth for its remote IP.
 func RecordConnTCPHealth(c net.Conn) {
+	RecordConnTCPHealthDir(c, DirAny)
+}
+
+// RecordConnTCPHealthDir samples kernel TCP_INFO from c with an explicit
+// traffic direction hint and updates defaultIPHealth for its remote IP.
+func RecordConnTCPHealthDir(c net.Conn, dir DialDirection) {
 	if c == nil {
 		return
 	}
@@ -287,7 +431,7 @@ func RecordConnTCPHealth(c net.Conn) {
 	if !ok {
 		return
 	}
-	defaultIPHealth.recordTCPPath(ip.String(), p, time.Now())
+	defaultIPHealth.recordTCPPathDir(ip.String(), p, dir, time.Now())
 }
 
 // RecordIPFailure records a dial or TLS handshake failure for addr (either a

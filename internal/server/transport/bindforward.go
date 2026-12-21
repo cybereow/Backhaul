@@ -112,10 +112,19 @@ func newBindForwardProxy(port int, enqueue func(conn net.Conn, remoteAddr string
 		var pre bytes.Buffer
 		fmt.Fprintf(&pre, "%s %s %s\r\nHost: %s\r\n", r.Method, r.RequestURI, r.Proto, r.Host)
 		expectContinue := strings.EqualFold(r.Header.Get("Expect"), "100-continue")
+		isUpgrade := r.Header.Get("Upgrade") != "" || headerHasToken(r.Header.Values("Connection"), "upgrade")
 		hdr := r.Header
-		if expectContinue {
+		if expectContinue || !isUpgrade {
 			hdr = r.Header.Clone()
-			hdr.Del("Expect")
+			if expectContinue {
+				hdr.Del("Expect")
+			}
+			if !isUpgrade {
+				// Prevent upstream reverse proxies (nginx/Traefik/Caddy) from
+				// returning a hijacked socket to their keep-alive pool after
+				// a non-upgrade request completes.
+				hdr.Set("Connection", "close")
+			}
 		}
 		_ = hdr.Write(&pre)
 		for _, te := range r.TransferEncoding {
@@ -128,7 +137,7 @@ func newBindForwardProxy(port int, enqueue func(conn net.Conn, remoteAddr string
 		}
 		// The user's own socket goes into the tunnel, like one accepted on a
 		// mapped port; only the replayed prefix is served ahead of it.
-		if !enqueue(&prefixConn{Conn: conn, pre: &pre}, remoteAddr) {
+		if !enqueue(&prefixConn{Conn: conn, pre: &pre, closeNon101: isUpgrade}, remoteAddr) {
 			_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			conn.Close()
 			return
@@ -141,11 +150,95 @@ func newBindForwardProxy(port int, enqueue func(conn net.Conn, remoteAddr string
 	})
 }
 
+func headerHasToken(values []string, want string) bool {
+	for _, v := range values {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // prefixConn serves pre first, then the connection itself. LocalAddr and
 // RemoteAddr are the real socket's, so the flow is labelled with the bind port.
 type prefixConn struct {
 	net.Conn
-	pre *bytes.Buffer
+	pre         *bytes.Buffer
+	closeNon101 bool
+	respChecked bool
+}
+
+// Write injects "Connection: close" on the first HTTP response of a rejected
+// Upgrade (non-101) so an upstream reverse proxy cannot reuse the hijacked
+// socket for subsequent requests (e.g. /pull/socket/tunnel).
+func (c *prefixConn) Write(p []byte) (int, error) {
+	if !c.closeNon101 || c.respChecked {
+		return c.Conn.Write(p)
+	}
+	c.respChecked = true
+	if bytes.HasPrefix(p, []byte("HTTP/")) {
+		if lineEnd := bytes.Index(p, []byte("\r\n")); lineEnd > 0 {
+			statusLine := p[:lineEnd]
+			if !bytes.Contains(statusLine, []byte(" 101 ")) {
+				if hdrEnd := bytes.Index(p, []byte("\r\n\r\n")); hdrEnd >= lineEnd {
+					if !bytes.Contains(bytes.ToLower(p[:hdrEnd]), []byte("\r\nconnection:")) {
+						out := make([]byte, 0, len(p)+len("\r\nConnection: close"))
+						out = append(out, p[:hdrEnd]...)
+						out = append(out, "\r\nConnection: close"...)
+						out = append(out, p[hdrEnd:]...)
+						for len(out) > 0 {
+							n, err := c.Conn.Write(out)
+							if n > 0 {
+								out = out[n:]
+							}
+							if err != nil {
+								return 0, err
+							}
+						}
+						return len(p), nil
+					}
+				}
+			}
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+// ReadFrom prevents Go's io.Copy from promoting *net.TCPConn.ReadFrom and
+// bypassing Write before the first HTTP response of an Upgrade has been checked.
+func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
+	if !c.closeNon101 || c.respChecked {
+		if rf, ok := c.Conn.(io.ReaderFrom); ok {
+			return rf.ReadFrom(r)
+		}
+		return io.Copy(struct{ io.Writer }{c.Conn}, r)
+	}
+	var total int64
+	buf := make([]byte, 32<<10)
+	for !c.respChecked {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			w, werr := c.Write(buf[:n])
+			total += int64(w)
+			if werr != nil {
+				return total, werr
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
+	if rf, ok := c.Conn.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		return total + n, err
+	}
+	n, err := io.Copy(struct{ io.Writer }{c.Conn}, r)
+	return total + n, err
 }
 
 // CloseWrite and CloseRead keep the half-close a mapped port's socket has: the

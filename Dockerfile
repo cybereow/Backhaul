@@ -24,10 +24,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w -X github.com/musix/backhaul/cmd.BuildCommit=${COMMIT}" -o /out/backhaul .
 
 # ---- runtime stage ----
-FROM alpine:3.20
+FROM alpine:3.24
 
-# Root CA bundle is required for outbound TLS (wss/wssmux to a CDN, etc.).
-RUN apk add --no-cache ca-certificates && update-ca-certificates
+# Patch base packages (e.g. musl) and install root CAs for outbound TLS.
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && update-ca-certificates
 
 COPY --from=builder /out/backhaul /usr/local/bin/backhaul
 

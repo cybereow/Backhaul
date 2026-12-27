@@ -67,17 +67,36 @@ func attemptTcpDialer(
 		return finishTCPConn(conn, nodelay)
 	}
 
+	var overallDeadline time.Time
+	if timeout > 0 {
+		overallDeadline = time.Now().Add(timeout)
+	}
+	if d, ok := ctx.Deadline(); ok && (overallDeadline.IsZero() || d.Before(overallDeadline)) {
+		overallDeadline = d
+	}
+
 	var lastErr error
-	for _, cand := range candidates {
+	for i, cand := range candidates {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		dialCtx := ctx
 		var cancel context.CancelFunc
-		if timeout > 0 {
-			perTry := min(timeout/time.Duration(len(candidates)), 2*time.Second)
-			if perTry < 1500*time.Millisecond {
-				perTry = min(timeout, 1500*time.Millisecond)
+		if !overallDeadline.IsZero() {
+			rem := time.Until(overallDeadline)
+			if rem <= 0 {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, context.DeadlineExceeded
+			}
+			left := len(candidates) - i
+			perTry := rem / time.Duration(left)
+			if left > 1 && perTry > 2*time.Second {
+				perTry = 2 * time.Second
+			}
+			if perTry <= 0 {
+				perTry = rem
 			}
 			dialCtx, cancel = context.WithTimeout(ctx, perTry)
 		}
@@ -181,6 +200,20 @@ func prepareDialCandidates(
 		LocalAddr:       localTCPAddr,
 	}
 
+	if host == "" {
+		// Preserve net.ResolveTCPAddr semantics for empty-host destinations
+		// such as ":8080" (local loopback on that port).
+		addr, rerr := net.ResolveTCPAddr("tcp", remoteAddress)
+		if rerr != nil {
+			return "", "", nil, nil, fmt.Errorf("DNS resolution: %v", rerr)
+		}
+		ip := addr.IP
+		if ip == nil {
+			ip = net.IPv4(127, 0, 0, 1)
+		}
+		return host, port, dialer, []net.IPAddr{{IP: ip, Zone: addr.Zone}}, nil
+	}
+
 	if ip := net.ParseIP(host); ip != nil {
 		return host, port, dialer, []net.IPAddr{{IP: ip}}, nil
 	}
@@ -192,7 +225,7 @@ func prepareDialCandidates(
 	if len(ips) == 1 {
 		return host, port, dialer, ips, nil
 	}
-	return host, port, dialer, defaultIPHealth.orderIPs(ips, time.Now()), nil
+	return host, port, dialer, defaultIPHealth.orderIPsForDir(ips, DialDirectionFromContext(ctx), time.Now()), nil
 }
 
 func finishTCPConn(conn net.Conn, nodelay bool) (*net.TCPConn, error) {

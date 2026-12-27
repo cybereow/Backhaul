@@ -404,3 +404,29 @@ func TestClientHelloFragmentConnSplitsFirstWriteOnly(t *testing.T) {
 	require.Equal(t, before+1, len(rec.writes))
 	require.Equal(t, next, rec.writes[before])
 }
+
+func TestUtlsDialTLSSingleCandidateHonorsTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+
+	start := time.Now()
+	_, err = UtlsDialTLS(context.Background(), ln.Addr().String(), "localhost", true, []string{"http/1.1"}, 250*time.Millisecond, 0, true, 0, 0, 0)
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	require.Less(t, elapsed, 2*time.Second, "single-candidate uTLS handshake must respect timeout parameter")
+
+	select {
+	case c := <-accepted:
+		c.Close()
+	case <-time.After(time.Second):
+	}
+}

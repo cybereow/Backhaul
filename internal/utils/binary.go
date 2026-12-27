@@ -302,6 +302,22 @@ const (
 	// group. A client that does accepts; an older one refuses the mode, and the
 	// server then opens promotable flows without replay, as it always did.
 	AttachProbe byte = 2
+	// AttachSpliceStripe promotes a raw flow onto N zero-copy splice-striped legs
+	// (flags low 4 bits = leg count 2..15, bit 0x80 = AttachFlagSplitDir).
+	AttachSpliceStripe byte = 3
+	// AttachSpliceAddLeg hot-adds a replacement raw leg to a running
+	// SpliceStripePump (flags: 0 = bidi, 1 = up-only, 2 = down-only).
+	AttachSpliceAddLeg byte = 4
+	// AttachSplitDir promotes a raw flow onto two half-duplex unframed raw legs
+	// (flags: 0 = up-leg, 1 = down-leg).
+	AttachSplitDir byte = 5
+)
+
+// AttachFlagSplitDir marks an AttachSpliceStripe group as split-direction,
+// and AttachFlagPrimary marks the primary leg (index 0) used for count exchange.
+const (
+	AttachFlagSplitDir byte = 0x80
+	AttachFlagPrimary  byte = 0x40
 )
 
 // AttachFlagReopen, on an AttachResume: the server has heard nothing back for

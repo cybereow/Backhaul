@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,5 +215,203 @@ func TestPrefixConnKeepsHalfClose(t *testing.T) {
 	got := make([]byte, 4+10)
 	if _, err := io.ReadFull(c, got); err != nil || string(got) != "headstill open" {
 		t.Fatalf("read after CloseWrite: %q %v", got, err)
+	}
+}
+
+func TestBindForwardDoesNotPoisonKeepAliveOnRejectedUpgrade(t *testing.T) {
+	t.Run("rejected upgrade injects Connection close", func(t *testing.T) {
+		h := newLCHarness(t, func(c *WsMuxConfig) { c.Ports = nil })
+		h.control()
+		conn := h.dial("/tunnel")
+		sess, err := smux.Server(conn.NetConn(), lcSmuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { sess.Close() })
+
+		go func() {
+			for {
+				st, err := sess.AcceptStream()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer st.Close()
+					kind, err := utils.ReadFlowKind(st)
+					if err != nil {
+						return
+					}
+					switch kind {
+					case utils.FlowPing:
+						if nonce, err := utils.ReceiveFlowPing(st); err == nil {
+							_ = utils.EchoFlowPing(st, nonce)
+						}
+					case utils.FlowPlain:
+						_, _, err := utils.ReceiveFlowPlain(st)
+						if err != nil {
+							return
+						}
+						_, _ = http.ReadRequest(bufio.NewReader(st))
+						_, _ = io.WriteString(st, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+					}
+				}()
+			}
+		}()
+
+		c, err := net.Dial("tcp", h.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		req := "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+		if _, err := io.WriteString(c, req); err != nil {
+			t.Fatal(err)
+		}
+		rawResp, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawResp), "Connection: close\r\n") {
+			t.Fatalf("raw response missing Connection: close: %q", string(rawResp))
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(rawResp)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			t.Fatalf("status = %d, want 404", resp.StatusCode)
+		}
+		if !resp.Close {
+			t.Fatalf("resp.Close = false, want true (raw=%q)", string(rawResp))
+		}
+	})
+
+	t.Run("non-upgrade request forwards Connection close", func(t *testing.T) {
+		h := newLCHarness(t, func(c *WsMuxConfig) { c.Ports = nil })
+		h.control()
+		conn := h.dial("/tunnel")
+		sess, err := smux.Server(conn.NetConn(), lcSmuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { sess.Close() })
+
+		gotConnHdr := make(chan string, 1)
+		go func() {
+			for {
+				st, err := sess.AcceptStream()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer st.Close()
+					kind, err := utils.ReadFlowKind(st)
+					if err != nil {
+						return
+					}
+					switch kind {
+					case utils.FlowPing:
+						if nonce, err := utils.ReceiveFlowPing(st); err == nil {
+							_ = utils.EchoFlowPing(st, nonce)
+						}
+					case utils.FlowPlain:
+						_, _, err := utils.ReceiveFlowPlain(st)
+						if err != nil {
+							return
+						}
+						req, err := http.ReadRequest(bufio.NewReader(st))
+						if err != nil {
+							return
+						}
+						gotConnHdr <- req.Header.Get("Connection")
+						_, _ = io.WriteString(st, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+					}
+				}()
+			}
+		}()
+
+		c, err := net.Dial("tcp", h.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(c, "GET /plain HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		select {
+		case got := <-gotConnHdr:
+			if got != "close" {
+				t.Fatalf("forwarded Connection header = %q, want %q", got, "close")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("backend never received request")
+		}
+	})
+}
+
+func TestPrefixConnCloseNon101SplitKeepAliveAnd1xx(t *testing.T) {
+	cases := []struct {
+		name      string
+		parts     []string
+		wantClose bool
+	}{
+		{
+			name:      "split status and headers",
+			parts:     []string{"HTTP/1.1 404 Not Found\r\n", "Content-Length: 0\r\n\r\n"},
+			wantClose: true,
+		},
+		{
+			name:      "replaces existing keep-alive",
+			parts:     []string{"HTTP/1.1 404 Not Found\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"},
+			wantClose: true,
+		},
+		{
+			name:      "skips 103 interim and closes final 404",
+			parts:     []string{"HTTP/1.1 103 Early Hints\r\n\r\n", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"},
+			wantClose: true,
+		},
+		{
+			name:      "leaves 101 switching protocols untouched",
+			parts:     []string{"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"},
+			wantClose: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			c := &prefixConn{Conn: a, closeNon101: true}
+			go func() {
+				for _, part := range tc.parts {
+					if _, err := c.Write([]byte(part)); err != nil {
+						return
+					}
+				}
+				_ = c.Close()
+			}()
+			res, err := io.ReadAll(b)
+			_ = b.Close()
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			lastResp := res[bytes.LastIndex(res, []byte("HTTP/")):]
+			hasClose := bytes.Contains(bytes.ToLower(lastResp), []byte("connection: close"))
+			hasKeepAlive := bytes.Contains(bytes.ToLower(lastResp), []byte("connection: keep-alive"))
+			if tc.wantClose {
+				if !hasClose || hasKeepAlive {
+					t.Fatalf("final response = %q, want Connection: close and no keep-alive", lastResp)
+				}
+			} else if hasClose {
+				t.Fatalf("101 response unexpectedly rewritten: %q", lastResp)
+			}
+		})
 	}
 }

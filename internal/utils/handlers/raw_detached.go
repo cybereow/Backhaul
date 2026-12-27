@@ -69,6 +69,11 @@ func (c *DetachedRawConn) TakeLeft() ([]byte, net.Conn) {
 	return left, c.Conn
 }
 
+// HasPendingLeft reports whether unread read-ahead bytes remain buffered.
+func (c *DetachedRawConn) HasPendingLeft() bool {
+	return len(c.left) > 0
+}
+
 // WriteRecord writes hdr followed by payload in a single writev(2) syscall
 // when the underlying connection is a *net.TCPConn, avoiding a userspace copy.
 func (c *DetachedRawConn) WriteRecord(hdr, payload []byte) (int, error) {

@@ -53,8 +53,12 @@ type e2eOpts struct {
 	probeEvery      time.Duration // client RawProbeInterval (0 = 200ms here, negative = never probe)
 	probeTTL        time.Duration // server RawProbeTTL
 	via             func(tunnelAddr string) string
-	skipRawVerified bool // do not wait for the server to trust raw flows
-	speedtest       bool
+	skipRawVerified   bool // do not wait for the server to trust raw flows
+	speedtest         bool
+	serverRawStripe   int
+	clientRawStripe   int
+	serverRawSplitDir bool
+	clientRawSplitDir bool
 }
 
 // startWsE2EFull also sets the client's pool size and idle ceiling
@@ -123,6 +127,8 @@ func startWsE2EOpts(t *testing.T, dest func(net.Conn), o e2eOpts) (string, *WsTr
 		Mode:        config.WS,
 		Ports:       []string{fmt.Sprintf("127.0.0.1:%d=%s", publicPort, ln.Addr().String())},
 		Raw:         o.raw,
+		RawStripe:   o.serverRawStripe,
+		RawSplitDir: o.serverRawSplitDir,
 		MaxConnAge:  o.maxAge,
 		RawProbeTTL: o.probeTTL,
 		Speedtest:   o.speedtest,
@@ -145,6 +151,8 @@ func startWsE2EOpts(t *testing.T, dest func(net.Conn), o e2eOpts) (string, *WsTr
 		Mode:             config.WS,
 		Path:             "/",
 		RawProbeInterval: o.probeEvery,
+		RawStripe:        o.clientRawStripe,
+		RawSplitDir:      o.clientRawSplitDir,
 	}, clientLogger)
 	go client.Start()
 

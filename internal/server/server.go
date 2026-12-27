@@ -143,6 +143,8 @@ func (s *Server) Start() {
 			ProxyProtocol: s.config.ProxyProtocol,
 			Raw:           s.config.Raw,
 			RawReplay:     s.config.RawReplay,
+			RawStripe:     s.config.RawStripe,
+			RawSplitDir:   s.config.RawSplitDir,
 			Speedtest:     s.config.Speedtest,
 			SO_RCVBUF:     s.config.SO_RCVBUF,
 			SO_SNDBUF:     s.config.SO_SNDBUF,

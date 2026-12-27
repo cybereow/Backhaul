@@ -83,11 +83,19 @@ type PumpSwapper struct {
 	replayEnd    func() // nil, or called once when replay is given up (OnReplayEnd)
 
 	holdReleased     bool          // HoldReleasedTunnels
-	rawOffload       bool          // EnableRawSpliceOffload
+	rawOffload       bool          // EnableRawSpliceOffload (self-trigger + accept peer hcRawSwitch)
+	allowRawSwitch   bool          // AllowRawSpliceOffload (accept/mirror peer hcRawSwitch)
 	rawOffloadMinWin int           // test override; 0 uses rawOffloadMinWindows
+	rawOffloadReq    atomic.Bool   // explicit request to switch send side to raw/splice
 	rawOffloaded     atomic.Bool   // true once either direction switched to unframed raw/splice
-	onRawOffload func()        // invoked once when either direction offloads to raw/splice
-	freezeWake   chan struct{} // FreezeUp nudges an upload pump parked on a full replay ring
+	upRawSwitching   bool          // guarded by mu; true while SwitchSendToRaw write is in flight
+	upRawSwitched    bool          // guarded by mu; true once upload pump committed to raw/splice
+	dlRawSwitched    bool          // guarded by mu; true once download pump received hcRawSwitch
+	baselineUpBps    atomic.Uint64 // max observed single-leg upload bytes/sec before offload
+	baselineDlBps    atomic.Uint64 // max observed single-leg download bytes/sec before offload
+	onRawOffload     func()        // invoked once when either direction offloads to raw/splice
+	onBulkTrigger    atomic.Pointer[func() bool]
+	freezeWake       chan struct{} // FreezeUp nudges an upload pump parked on a full replay ring
 	upDst        net.Conn      // the tunnel the upload pump writes to (guarded by mu); acks go there too
 	proxyHeader  []byte        // the PROXY protocol header written before Start: payload that replay must retain
 
@@ -148,6 +156,12 @@ func (p *PumpSwapper) UpBytes() uint64 { return p.upBytes.Load() }
 // the flow.
 func (p *PumpSwapper) DlBytes() uint64 { return p.dlBytes.Load() }
 
+// BaselineRates returns the peak observed single-leg upload and download
+// throughput (bytes/sec) before promotion/offload.
+func (p *PumpSwapper) BaselineRates() (upBps, dlBps uint64) {
+	return p.baselineUpBps.Load(), p.baselineDlBps.Load()
+}
+
 // Swaps is the number of swaps that have fully completed.
 func (p *PumpSwapper) Swaps() uint64 {
 	p.mu.Lock()
@@ -158,7 +172,7 @@ func (p *PumpSwapper) Swaps() uint64 {
 // switched records that one direction is on the new tunnel; the second one
 // completes the swap: the replaced tunnel is released (outside any lock) and the
 // swap state is reset for the next one.
-func (p *PumpSwapper) switched(up bool) {
+func (p *PumpSwapper) switched(up bool) (DirectPump, bool) {
 	p.mu.Lock()
 	if up {
 		p.upSwitched = true
@@ -167,7 +181,7 @@ func (p *PumpSwapper) switched(up bool) {
 	}
 	if !p.upSwitched || !p.dlSwitched {
 		p.mu.Unlock()
-		return
+		return nil, false
 	}
 	old := p.cur
 	p.cur, p.next = p.next, nil
@@ -176,8 +190,19 @@ func (p *PumpSwapper) switched(up bool) {
 	p.upAck = make(chan struct{})
 	p.installCh = make(chan struct{})
 	p.swaps++
+	dp, isDirect := p.cur.(DirectPump)
+	var onOffload func()
+	if isDirect {
+		onOffload = p.markRawOffloadedLocked()
+	}
 	p.mu.Unlock()
+	if onOffload != nil {
+		onOffload()
+	}
 	go p.release(old)
+	if isDirect {
+		return dp, true
+	}
 	if p.replaying() != nil {
 		// An ACK sent on the old tunnel after the peer stopped reading it never
 		// arrived, and with no more data nothing would trigger another: say again,
@@ -188,6 +213,7 @@ func (p *PumpSwapper) switched(up bool) {
 		p.replay.resetAcked()
 		p.kickAck()
 	}
+	return nil, false
 }
 
 // ReleaseLinger is how long a tunnel the flow was moved off is kept for the peer
@@ -321,6 +347,11 @@ func (p *PumpSwapper) Start() {
 }
 
 func (p *PumpSwapper) start() {
+	if p.allowRawSwitch {
+		if hc, ok := p.cur.(*halfCloseConn); ok {
+			hc.AllowRawSwitch()
+		}
+	}
 	if p.replay != nil {
 		p.attachAcks(p.cur)
 	}
@@ -376,18 +407,57 @@ func (p *PumpSwapper) start() {
 func (p *PumpSwapper) Swappable() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.aborted && !p.suspended && !p.freezeReq && !p.rawOffloaded.Load() && !(p.upEnded && p.dlEnded)
+	return !p.aborted && !p.suspended && !p.freezeReq && !p.upRawSwitching && !p.upRawSwitched && !p.dlRawSwitched && !p.rawOffloaded.Load() && !(p.upEnded && p.dlEnded)
 }
 
 // EnableRawSpliceOffload allows a bulk RAW3 flow to switch in-place via
 // hcRawSwitch to unframed kernel splice(2). Must be called before Start.
 func (p *PumpSwapper) EnableRawSpliceOffload() {
 	p.rawOffload = true
+	p.allowRawSwitch = true
+}
+
+// AllowRawSpliceOffload permits this flow to accept and mirror a peer-initiated
+// hcRawSwitch without self-triggering single-leg bulk offload (used on clients
+// where the server orchestrates multi-leg striping and falls back to hcRawSwitch
+// on pool overflow). Must be called before Start.
+func (p *PumpSwapper) AllowRawSpliceOffload() {
+	p.allowRawSwitch = true
 }
 
 // OnRawOffload registers a callback invoked once when either direction switches
 // to unframed raw/splice. Must be called before Start.
 func (p *PumpSwapper) OnRawOffload(fn func()) { p.onRawOffload = fn }
+
+// OnBulkTrigger registers a callback invoked when sustained bulk traffic is
+// detected. If fn returns true, single-leg rawOffload is deferred so the caller
+// can promote the flow onto a multi-leg or split-direction DirectPump.
+func (p *PumpSwapper) OnBulkTrigger(fn func() bool) {
+	if fn == nil {
+		p.onBulkTrigger.Store(nil)
+		return
+	}
+	p.onBulkTrigger.Store(&fn)
+}
+
+// ClearBulkTrigger removes any registered bulk trigger so subsequent bulk
+// windows fall back to single-leg rawOffload.
+func (p *PumpSwapper) ClearBulkTrigger() {
+	p.onBulkTrigger.Store(nil)
+}
+
+// RequestRawOffload clears any bulk trigger and asks the upload pump to switch
+// its send side to unframed raw/splice immediately (even if idle in app.Read),
+// so the peer mirrors the switch on its send side as well.
+func (p *PumpSwapper) RequestRawOffload() {
+	p.ClearBulkTrigger()
+	p.mu.Lock()
+	if p.rawOffload && !p.aborted && !p.suspended && !p.freezeReq && !p.frozen && !p.installed && !p.upEnded && !p.upRawSwitching && !p.upRawSwitched {
+		p.rawOffloadReq.Store(true)
+		_ = p.app.SetReadDeadline(time.Now())
+	}
+	p.mu.Unlock()
+}
 
 // RawOffloaded reports whether the flow has offloaded to unframed raw/splice.
 func (p *PumpSwapper) RawOffloaded() bool {
@@ -429,21 +499,26 @@ func unwrapRawReadConn(c net.Conn) ([]byte, net.Conn) {
 }
 
 func unwrapRawWriteConn(c net.Conn) net.Conn {
-	if hc, ok := c.(*halfCloseConn); ok {
-		c = hc.RawConn()
-	}
-	if dr, ok := c.(*DetachedRawConn); ok {
-		return dr.NetConn()
-	}
-	if nc, ok := c.(interface{ NetConn() net.Conn }); ok {
-		return nc.NetConn()
+	for i := 0; i < 8 && c != nil; i++ {
+		switch w := c.(type) {
+		case *halfCloseConn:
+			c = w.RawConn()
+		case *DetachedRawConn:
+			c = w.NetConn()
+		case *pendingPrefixConn:
+			c = w.Conn
+		default:
+			// Never generically peel NetConn() (e.g. *tls.Conn / *utls.UConn)
+			// or we would bypass TLS encryption and write plaintext to the socket.
+			return c
+		}
 	}
 	return c
 }
 
 // unswappableLocked is the error for a swap that cannot be started, saying why.
 func (p *PumpSwapper) unswappableLocked() error {
-	return fmt.Errorf("%w (aborted=%v suspended=%v finished=%v swap pending=%v)", ErrPromoteUnavailable, p.aborted, p.suspended, p.upEnded && p.dlEnded, p.freezeReq)
+	return fmt.Errorf("%w (aborted=%v suspended=%v finished=%v swap pending=%v raw=%v)", ErrPromoteUnavailable, p.aborted, p.suspended, p.upEnded && p.dlEnded, p.freezeReq, p.rawOffloaded.Load() || p.upRawSwitching || p.upRawSwitched || p.dlRawSwitched)
 }
 
 // Unswappable is the error a swap started right now would be refused with (see
@@ -462,7 +537,7 @@ func (p *PumpSwapper) Unswappable() error {
 // flow). A swap that is still in progress also yields ErrPromoteUnavailable.
 func (p *PumpSwapper) FreezeUp(ctx context.Context) (uint64, error) {
 	p.mu.Lock()
-	if p.aborted || p.suspended || p.freezeReq || (p.upEnded && p.dlEnded) {
+	if p.aborted || p.suspended || p.freezeReq || p.upRawSwitching || p.upRawSwitched || p.dlRawSwitched || p.rawOffloaded.Load() || (p.upEnded && p.dlEnded) {
 		err := p.unswappableLocked()
 		p.mu.Unlock()
 		return 0, err
@@ -577,6 +652,7 @@ func (p *PumpSwapper) Install(newTunnel net.Conn, dlLimit uint64) error {
 		}
 	}
 	resendEnd := p.upEnded
+	_, isDirect := newTunnel.(DirectPump)
 	if p.upEnded {
 		p.upSwitched = true // no pump left to switch
 		p.upDst = newTunnel // ... so its ACKs must be pointed at the new tunnel here
@@ -599,7 +675,11 @@ func (p *PumpSwapper) Install(newTunnel net.Conn, dlLimit uint64) error {
 		}
 	}
 	close(ic)
-	if resendEnd {
+	if resendEnd && !isDirect {
+		// DirectPump (SpliceStripePump / SplitDirPump) takes ownership of app in
+		// RunDirect, reads the already-ended app socket to EOF, and half-closes
+		// only the upload side. Calling closeWrite on directPumpConn would fall
+		// back to Close() and tear down both directions before RunDirect starts.
 		closeWrite(newTunnel) // the upload's EOF goes to the new tunnel too
 	}
 	return nil
@@ -788,6 +868,7 @@ func readBufFor(dst net.Conn, full []byte) []byte {
 
 const (
 	rawOffloadBytes      = 1 << 20
+	stripeBulkBytes      = rawOffloadBytes / 4 // ~4.2 Mbps sustained triggers striping even if DPI-throttled
 	rawOffloadWindow     = 500 * time.Millisecond
 	rawOffloadMinWindows = 3
 )
@@ -811,9 +892,7 @@ func (p *PumpSwapper) spliceRemainder(dst, src net.Conn, pre []byte, counter *at
 	if dstTCP && srcTCP {
 		n64, cerr = copyRaw(dst, src)
 	} else {
-		bufPtr := copyBufferPool.Get().(*[]byte)
-		n64, cerr = io.CopyBuffer(onlyWriter{dst}, src, *bufPtr)
-		copyBufferPool.Put(bufPtr)
+		n64, cerr = PooledCopyNoSplice(dst, src)
 	}
 	counter.Add(uint64(n64))
 	if sniffer && n64 > 0 {
@@ -843,6 +922,7 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 	var winStart time.Time
 	var winBytes int
 	consecutiveBulkWindows := 0
+	bulkConsecWindows := 0
 	minBulkWindows := p.rawOffloadMinWin
 	if minBulkWindows <= 0 {
 		minBulkWindows = rawOffloadMinWindows
@@ -875,7 +955,9 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 					interrupted := false
 					ringSaturated := false
 					sent := full[:n] // what goes to the tunnel
-					if p.replaying() != nil {
+					var pinnedBP *[]byte
+					var pinnedRing *replayRing
+					if r := p.replaying(); r != nil {
 						// Keep what is being sent until the peer acknowledges it, and
 						// wait here (not in the app's socket) while a full window of it
 						// is unacknowledged.
@@ -890,20 +972,26 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 							// read instead of letting the ring grow past its limit.
 							pend = n
 						} else if n >= ringOwnMin {
-							// The ring keeps this very buffer until the peer has the
-							// bytes: no copy. What is written below is read from it, and
-							// cannot be acknowledged before it has been written.
-							p.replay.ring.appendOwned(bufPtr, n)
-							sent = full[:n]
-							bufPtr = copyBufferPool.Get().(*[]byte)
-							full = *bufPtr
+							// Pin the owned buffer so a concurrent reverse hcRawSwitch
+							// discard() cannot recycle it into copyBufferPool while
+							// writeFull is still reading from sent.
+							if r.ring.appendOwnedPinned(bufPtr, n) {
+								pinnedBP = bufPtr
+								pinnedRing = r.ring
+								sent = full[:n]
+								bufPtr = copyBufferPool.Get().(*[]byte)
+								full = *bufPtr
+							}
 						} else {
-							p.replay.ring.append(full[:n])
+							r.ring.append(full[:n])
 						}
 					}
 					if !interrupted {
 						t1 := time.Now()
 						w, werr := writeFull(dst, sent)
+						if pinnedRing != nil {
+							pinnedRing.unpin(pinnedBP)
+						}
 						pumpWait[waitTunnelWrite].Add(int64(time.Since(t1)))
 						p.upBytes.Add(uint64(w))
 						if sniffer {
@@ -913,38 +1001,90 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 							p.Abort()
 							return
 						}
-						if werr == nil && p.rawOffload {
-							now := time.Now()
-							if winStart.IsZero() {
-								winStart = now
-							} else if now.Sub(winStart) > rawOffloadWindow {
-								if winBytes >= rawOffloadBytes {
-									consecutiveBulkWindows++
-								} else {
-									consecutiveBulkWindows = 0
+						if werr == nil {
+							var switchBulk bool
+							if p.rawOffload {
+								now := time.Now()
+								if winStart.IsZero() {
+									winStart = now
+								} else if el := now.Sub(winStart); el > rawOffloadWindow {
+									if el > 0 && winBytes > 0 {
+										rate := uint64(winBytes) * uint64(time.Second) / uint64(el)
+										for {
+											cur := p.baselineUpBps.Load()
+											if rate <= cur || p.baselineUpBps.CompareAndSwap(cur, rate) {
+												break
+											}
+										}
+									}
+									if el >= 2*rawOffloadWindow {
+										// At least one full idle window passed: separated
+										// bursts must not accumulate as sustained bulk.
+										consecutiveBulkWindows = 0
+										bulkConsecWindows = 0
+									} else {
+										if winBytes >= rawOffloadBytes {
+											consecutiveBulkWindows++
+										} else {
+											consecutiveBulkWindows = 0
+										}
+										if winBytes >= stripeBulkBytes {
+											bulkConsecWindows++
+										} else {
+											bulkConsecWindows = 0
+										}
+									}
+									winStart = now
+									winBytes = 0
 								}
-								winStart = now
-								winBytes = 0
+								winBytes += n
+								sustainedBulk := consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes
+								fastStripeBulk := consecutiveBulkWindows >= min(minBulkWindows, 2)-1 && winBytes >= rawOffloadBytes
+								throttledStripeBulk := bulkConsecWindows >= minBulkWindows-1 && winBytes >= stripeBulkBytes
+								if (fastStripeBulk || throttledStripeBulk) && !p.rawOffloaded.Load() {
+									if fnPtr := p.onBulkTrigger.Load(); fnPtr != nil && *fnPtr != nil && (*fnPtr)() {
+										consecutiveBulkWindows = 0
+										bulkConsecWindows = 0
+										winBytes = 0
+										winStart = now
+										continue
+									}
+								}
+								switchBulk = ringSaturated || sustainedBulk
 							}
-							winBytes += n
-							sustainedBulk := consecutiveBulkWindows >= minBulkWindows-1 && winBytes >= rawOffloadBytes
-							if p.rawOffloaded.Load() || ringSaturated || sustainedBulk {
+							if (p.allowRawSwitch && (p.rawOffloaded.Load() || p.rawOffloadReq.Load())) || (p.rawOffload && switchBulk) {
 								if hc, ok := dst.(*halfCloseConn); ok {
 									p.mu.Lock()
-									canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded
-									var onOffload func()
+									canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded && !p.upRawSwitching && !p.upRawSwitched
 									if canSwitch {
-										onOffload = p.markRawOffloadedLocked()
+										p.upRawSwitching = true
+										_ = app.SetReadDeadline(time.Time{})
 									}
 									p.mu.Unlock()
 									if canSwitch {
-										if onOffload != nil {
-											onOffload()
-										}
 										rawTunnel, swErr := hc.SwitchSendToRaw()
 										if swErr != nil {
+											p.mu.Lock()
+											p.upRawSwitching = false
+											p.mu.Unlock()
+											if !hc.SendPoisoned() && p.Suspend() {
+												ndst, ok := p.parkUp()
+												if !ok {
+													return
+												}
+												dst = ndst
+												continue run
+											}
 											p.Abort()
 											return
+										}
+										p.mu.Lock()
+										p.upRawSwitching = false
+										p.upRawSwitched = true
+										onOffload := p.markRawOffloadedLocked()
+										p.mu.Unlock()
+										if onOffload != nil {
+											onOffload()
 										}
 										dstRaw := unwrapRawWriteConn(rawTunnel)
 										pre, srcApp := unwrapRawReadConn(app)
@@ -995,9 +1135,50 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 				break run
 			}
 			if srcErr != nil && isTimeout(srcErr) {
-				// A wakeup whose freeze was withdrawn: not an application error.
+				// A wakeup whose freeze was withdrawn or raw offload requested: not an application error.
 				_ = app.SetReadDeadline(time.Time{})
 				srcErr = nil
+			}
+			if pend == 0 && srcErr == nil && p.allowRawSwitch && (p.rawOffloadReq.Load() || p.rawOffloaded.Load()) {
+				canSwitch := !p.freezeReq && !p.frozen && !p.suspended && !p.installed && !p.aborted && !p.upEnded && !p.upRawSwitching && !p.upRawSwitched
+				if hc, ok := dst.(*halfCloseConn); canSwitch && ok {
+					p.upRawSwitching = true
+					_ = app.SetReadDeadline(time.Time{})
+					p.mu.Unlock()
+					rawTunnel, swErr := hc.SwitchSendToRaw()
+					if swErr != nil {
+						p.mu.Lock()
+						p.upRawSwitching = false
+						p.mu.Unlock()
+						if !hc.SendPoisoned() && p.Suspend() {
+							ndst, ok := p.parkUp()
+							if !ok {
+								return
+							}
+							dst = ndst
+							continue run
+						}
+						p.Abort()
+						return
+					}
+					p.mu.Lock()
+					p.upRawSwitching = false
+					p.upRawSwitched = true
+					onOffload := p.markRawOffloadedLocked()
+					p.mu.Unlock()
+					if onOffload != nil {
+						onOffload()
+					}
+					dstRaw := unwrapRawWriteConn(rawTunnel)
+					pre, srcApp := unwrapRawReadConn(app)
+					if p.spliceRemainder(dstRaw, srcApp, pre, &p.upBytes, usage, remotePort, sniffer) {
+						p.mu.Lock()
+						p.upEnded = true
+						p.checkParkedLocked()
+						p.mu.Unlock()
+					}
+					return
+				}
 			}
 			if pend > 0 {
 				// The freeze that interrupted the send was withdrawn: send it now.
@@ -1055,8 +1236,22 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 		}
 		dst = p.next // published by Install before installCh was closed
 		p.upDst = dst
+		if pend > 0 {
+			if _, isDirect := dst.(DirectPump); isDirect {
+				p.app = &pendingPrefixConn{Conn: p.app, prefix: append([]byte(nil), buf[:pend]...)}
+				pend = 0
+			}
+		}
 		p.mu.Unlock()
-		p.switched(true)
+		if dp, takeDirect := p.switched(true); takeDirect {
+			p.mu.Lock()
+			appConn := p.app
+			p.mu.Unlock()
+			dp.RunDirect(p.ctx, appConn)
+			return
+		} else if _, isDirect := dst.(DirectPump); isDirect {
+			return
+		}
 	}
 }
 
@@ -1069,6 +1264,15 @@ func (p *PumpSwapper) pumpTunnelToApp(usage *web.Usage, remotePort int, sniffer 
 	p.mu.Lock()
 	src := p.cur
 	p.mu.Unlock()
+
+	var winStart time.Time
+	var winBytes int
+	consecutiveBulkWindows := 0
+	bulkConsecWindows := 0
+	minBulkWindows := p.rawOffloadMinWin
+	if minBulkWindows <= 0 {
+		minBulkWindows = rawOffloadMinWindows
+	}
 
 dl:
 	for { // one pass per tunnel the flow is carried on
@@ -1125,6 +1329,52 @@ dl:
 					return
 				}
 				p.noteDelivered()
+				if p.rawOffload && !p.rawOffloaded.Load() {
+					if fnPtr := p.onBulkTrigger.Load(); fnPtr != nil && *fnPtr != nil {
+						now := time.Now()
+						if winStart.IsZero() {
+							winStart = now
+						} else if el := now.Sub(winStart); el > rawOffloadWindow {
+							if el > 0 && winBytes > 0 {
+								rate := uint64(winBytes) * uint64(time.Second) / uint64(el)
+								for {
+									cur := p.baselineDlBps.Load()
+									if rate <= cur || p.baselineDlBps.CompareAndSwap(cur, rate) {
+										break
+									}
+								}
+							}
+									if el >= 2*rawOffloadWindow {
+										consecutiveBulkWindows = 0
+										bulkConsecWindows = 0
+									} else {
+										if winBytes >= rawOffloadBytes {
+											consecutiveBulkWindows++
+										} else {
+											consecutiveBulkWindows = 0
+										}
+										if winBytes >= stripeBulkBytes {
+											bulkConsecWindows++
+										} else {
+											bulkConsecWindows = 0
+										}
+									}
+							winStart = now
+							winBytes = 0
+						}
+						winBytes += n
+						fastStripeBulk := consecutiveBulkWindows >= min(minBulkWindows, 2)-1 && winBytes >= rawOffloadBytes
+						throttledStripeBulk := bulkConsecWindows >= minBulkWindows-1 && winBytes >= stripeBulkBytes
+						if fastStripeBulk || throttledStripeBulk {
+							if (*fnPtr)() {
+								consecutiveBulkWindows = 0
+								bulkConsecWindows = 0
+								winBytes = 0
+								winStart = now
+							}
+						}
+					}
+				}
 			}
 			if err == nil {
 				continue
@@ -1165,7 +1415,16 @@ dl:
 				// stream is irrelevant.
 			case !installed && errors.Is(err, ErrHalfCloseRawSwitch):
 				p.mu.Lock()
+				if !p.allowRawSwitch || p.suspended || p.aborted || p.freezeReq || p.frozen {
+					p.mu.Unlock()
+					p.Abort()
+					return
+				}
+				p.dlRawSwitched = true
 				onOffload := p.markRawOffloadedLocked()
+				if !p.upEnded && !p.aborted && !p.upRawSwitching && !p.upRawSwitched {
+					_ = p.app.SetReadDeadline(time.Now())
+				}
 				p.mu.Unlock()
 				if onOffload != nil {
 					onOffload()
@@ -1218,7 +1477,15 @@ dl:
 		}
 		src = p.next
 		p.mu.Unlock()
-		p.switched(false)
+		if dp, takeDirect := p.switched(false); takeDirect {
+			p.mu.Lock()
+			appConn := p.app
+			p.mu.Unlock()
+			dp.RunDirect(p.ctx, appConn)
+			return
+		} else if _, isDirect := src.(DirectPump); isDirect {
+			return
+		}
 	}
 }
 
@@ -1390,6 +1657,11 @@ func (p *PumpSwapper) ReplayLen() int {
 
 // attachAcks routes the ACK records arriving on c to the replay ring.
 func (p *PumpSwapper) attachAcks(c net.Conn) {
+	if p.allowRawSwitch {
+		if hc, ok := c.(*halfCloseConn); ok {
+			hc.AllowRawSwitch()
+		}
+	}
 	if ac, ok := c.(ackConn); ok {
 		r := p.replay
 		ac.SetAckHandler(func(off uint64) {

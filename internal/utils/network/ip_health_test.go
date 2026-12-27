@@ -189,3 +189,65 @@ func TestIPHealthPenalizesDialFailRate(t *testing.T) {
 		t.Fatalf("expected clean-handshake IP 185.173.129.53 to be preferred after .131 dial failures, got %d/8", preferredClean)
 	}
 }
+
+func TestIPHealthDirectionalPreferenceAndExploration(t *testing.T) {
+	tr := newIPHealthTracker()
+	now := time.Now()
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("45.135.241.131")},
+		{IP: net.ParseIP("185.173.129.53")},
+	}
+
+	// .131 is great for download (100 Mbps, 0.1% loss) but shaped on upload (6 Mbps).
+	tr.recordTCPPathDir("45.135.241.131", TCPPath{
+		RTT:          78 * time.Millisecond,
+		Retrans:      1,
+		DataSegsOut:  1000,
+		DeliveryRate: 12_500_000,
+	}, DirDownload, now)
+	tr.recordTCPPathDir("45.135.241.131", TCPPath{
+		RTT:          78 * time.Millisecond,
+		Retrans:      5,
+		DataSegsOut:  1000,
+		DeliveryRate: 750_000,
+	}, DirUpload, now)
+
+	// .53 is great for upload (40 Mbps, 0.5% loss) but lossy on download (25% loss).
+	tr.recordTCPPathDir("185.173.129.53", TCPPath{
+		RTT:          85 * time.Millisecond,
+		Retrans:      250,
+		DataSegsOut:  1000,
+		DeliveryRate: 2_000_000,
+	}, DirDownload, now)
+	tr.recordTCPPathDir("185.173.129.53", TCPPath{
+		RTT:          85 * time.Millisecond,
+		Retrans:      5,
+		DataSegsOut:  1000,
+		DeliveryRate: 5_000_000,
+	}, DirUpload, now)
+
+	dlBest, dlExplore := 0, 0
+	for i := 0; i < 8; i++ {
+		dl := tr.orderIPsForDir(ips, DirDownload, now.Add(time.Duration(i)*time.Second))
+		if dl[0].String() == "45.135.241.131" {
+			dlBest++
+		} else {
+			dlExplore++
+		}
+	}
+	ulBest, ulExplore := 0, 0
+	for i := 0; i < 8; i++ {
+		ul := tr.orderIPsForDir(ips, DirUpload, now.Add(time.Duration(i)*time.Second))
+		if ul[0].String() == "185.173.129.53" {
+			ulBest++
+		} else {
+			ulExplore++
+		}
+	}
+	if dlBest != 6 || dlExplore != 2 {
+		t.Fatalf("download preference/explore = %d/%d, want 6/2", dlBest, dlExplore)
+	}
+	if ulBest != 6 || ulExplore != 2 {
+		t.Fatalf("upload preference/explore = %d/%d, want 6/2", ulBest, ulExplore)
+	}
+}

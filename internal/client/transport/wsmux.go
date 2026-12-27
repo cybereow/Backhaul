@@ -623,7 +623,7 @@ func (c *WsMuxTransport) channelDialer() {
 				}
 				continue
 			}
-			c.gov.onSuccess(time.Now(), time.Since(dialStart))
+			c.gov.onDialSuccess(dialStart, time.Now(), time.Since(dialStart))
 			// Owned from the moment it exists: if the generation was stopped while
 			// this dial was in flight, own closes the socket and we just leave.
 			if !g.own(tunnelWSConn) {
@@ -982,7 +982,7 @@ func (c *WsMuxTransport) reconnectControl(old *network.WebSocketConn, oldDone <-
 		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", dialTimeout, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
 		rel()
 		if err == nil {
-			c.gov.onSuccess(time.Now(), time.Since(dialStart))
+			c.gov.onDialSuccess(dialStart, time.Now(), time.Since(dialStart))
 			if !g.own(conn) {
 				return
 			}
@@ -1074,7 +1074,7 @@ func (c *WsMuxTransport) tunnelDialer() {
 		atomic.AddInt32(&c.pendingDials, -1)
 		return
 	}
-	c.gov.onSuccess(time.Now(), time.Since(dialStart))
+	c.gov.onDialSuccess(dialStart, time.Now(), time.Since(dialStart))
 
 	// Increment active connections counter, then drop the in-flight mark: the
 	// connection is now a live pool member tracked by poolConnections.

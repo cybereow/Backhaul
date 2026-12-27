@@ -69,7 +69,7 @@ func (p *PumpSwapper) SuspendedCh() <-chan struct{} {
 // promotion; aborted; or finished).
 func (p *PumpSwapper) Suspend() bool {
 	p.mu.Lock()
-	if p.rawOffloaded.Load() || p.replaying() == nil || p.aborted || (p.upEnded && p.dlEnded && p.replay.settled()) {
+	if p.rawOffloaded.Load() || p.upRawSwitching || p.upRawSwitched || p.dlRawSwitched || p.replaying() == nil || p.aborted || (p.upEnded && p.dlEnded && p.replay.settled()) {
 		p.mu.Unlock()
 		return false
 	}

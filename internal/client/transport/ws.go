@@ -68,11 +68,13 @@ type WsTransport struct {
 	rawProbeWake chan struct{}
 	// rawFlows holds the raw flows that can be moved, by id, so that a connection
 	// the server hands over for a move finds its flow.
-	rawFlows    sync.Map
-	rawSwapMu   sync.Mutex
-	rawSwappers map[uint64]*handlers.PumpSwapper
-	rawGone     goneFlows
-	gov         *dialGovernor
+	rawFlows         sync.Map
+	rawSwapMu        sync.Mutex
+	rawSwappers      map[uint64]*handlers.PumpSwapper
+	rawStripeGroups  map[uint64]*rawStripeGroup
+	rawActiveStripes map[uint64]*handlers.SpliceStripePump
+	rawGone          goneFlows
+	gov              *dialGovernor
 }
 type WsConfig struct {
 	RemoteAddr    string
@@ -103,6 +105,8 @@ type WsConfig struct {
 	MSS              int
 	TLSVerify        bool // wss: verify the server certificate during the TLS handshake
 	TLSFragment      bool // wss: fragment the TLS ClientHello record across small TCP segments
+	RawStripe        int  // 0/1 = disabled; >= 2 = allow zero-copy splice(2) chunked striping
+	RawSplitDir      bool // allow half-duplex split-direction raw legs and directional edge IP bias
 }
 
 func (c *WsTransport) dialOptions() []network.DialOption {
@@ -303,7 +307,7 @@ func (c *WsTransport) channelDialer() {
 				}
 				continue
 			}
-			c.gov.onSuccess(time.Now(), time.Since(dialStart))
+			c.gov.onDialSuccess(dialStart, time.Now(), time.Since(dialStart))
 			// Owned from the moment it exists: if the generation was stopped while
 			// this dial was in flight, own closes the socket and we just leave.
 			if !g.own(tunnelWSConn) {
@@ -617,7 +621,7 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", dialTimeout, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
 		rel()
 		if err == nil {
-			c.gov.onSuccess(time.Now(), time.Since(dialStart))
+			c.gov.onDialSuccess(dialStart, time.Now(), time.Since(dialStart))
 			if !g.own(conn) {
 				return
 			}
@@ -799,9 +803,17 @@ func (c *WsTransport) tunnelDialer() {
 	}
 
 	// Dial to the tunnel server (retry=1 so dialGovernor controls retry pacing).
+	dialCtx := ctx
+	if c.config.RawSplitDir {
+		if atomic.LoadInt32(&c.dialSeq)%2 == 0 {
+			dialCtx = network.WithDialDirection(ctx, network.DirUpload)
+		} else {
+			dialCtx = network.WithDialDirection(ctx, network.DirDownload)
+		}
+	}
 	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
-	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
+	tunnelConn, err := network.WebSocketDialer(dialCtx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
 	releaseGov()
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)
@@ -824,7 +836,7 @@ func (c *WsTransport) tunnelDialer() {
 		atomic.AddInt32(&c.pendingDials, -1)
 		return
 	}
-	c.gov.onSuccess(time.Now(), time.Since(dialStart))
+	c.gov.onDialSuccess(dialStart, time.Now(), time.Since(dialStart))
 	defer g.release(tunnelConn)
 
 	// Increment active connections counter. The matching decrement runs exactly
@@ -884,8 +896,14 @@ func (c *WsTransport) tunnelDialer() {
 				}
 				c.handleRawAttach(g, tunnelConn, id, mode, flags)
 				return
-			case strings.HasPrefix(remoteAddr, handlers.RawFlowReplayPrefix):
-				idStr, targetAddr, ok := strings.Cut(strings.TrimPrefix(remoteAddr, handlers.RawFlowReplayPrefix), "|")
+			case strings.HasPrefix(remoteAddr, handlers.RawFlowReplayOffloadPrefix),
+				strings.HasPrefix(remoteAddr, handlers.RawFlowReplayPrefix):
+				allowOffload := strings.HasPrefix(remoteAddr, handlers.RawFlowReplayOffloadPrefix)
+				prefix := handlers.RawFlowReplayPrefix
+				if allowOffload {
+					prefix = handlers.RawFlowReplayOffloadPrefix
+				}
+				idStr, targetAddr, ok := strings.Cut(strings.TrimPrefix(remoteAddr, prefix), "|")
 				id, idOK := parseRawFlowID(idStr)
 				if !ok || !idOK {
 					c.logger.Infof("malformed raw replay open message %q", remoteAddrBytes)
@@ -898,7 +916,7 @@ func (c *WsTransport) tunnelDialer() {
 					tunnelConn.Close()
 					return
 				}
-				c.localDialerRawResumable(g, tunnelConn, resolvedAddr, port, id, true)
+				c.localDialerRawResumable(g, tunnelConn, resolvedAddr, port, id, true, allowOffload)
 				return
 			case strings.HasPrefix(remoteAddr, handlers.RawFlowNoReplayPrefix):
 				idStr, targetAddr, ok := strings.Cut(strings.TrimPrefix(remoteAddr, handlers.RawFlowNoReplayPrefix), "|")
@@ -914,7 +932,7 @@ func (c *WsTransport) tunnelDialer() {
 					tunnelConn.Close()
 					return
 				}
-				c.localDialerRawResumable(g, tunnelConn, resolvedAddr, port, id, false)
+				c.localDialerRawResumable(g, tunnelConn, resolvedAddr, port, id, false, false)
 				return
 			case strings.HasPrefix(remoteAddr, handlers.RawFlowResumePrefix):
 				// Not a new flow: this connection is the new carrier of one that is

@@ -75,6 +75,7 @@ type RawFlowConfig struct {
 
 // dir is the control block of one pump.
 type dir struct {
+	mu       sync.Mutex // serializes pause() kick with pump deadline/flag clearing
 	pauseReq atomic.Bool
 	paused   chan int64 // pump -> controller: paused at this many bytes of the segment
 	resume   chan resumeCmd
@@ -243,8 +244,14 @@ func (f *RawFlow) outPump(initSent int64) {
 			closeWrite(t.Conn)
 			return
 		case isTimeout(err) && f.out.pauseReq.Load():
+			// Serialize clearing deadline/pauseReq with pause()'s kick() so a
+			// fast pump wakeup (e.g. splice_gate seeing pauseReq early) can
+			// never clear the deadline before kick() sets it, while still
+			// clearing before sendPaused so the next Swap never races it.
+			f.out.mu.Lock()
 			f.app.SetReadDeadline(time.Time{})
 			f.out.pauseReq.Store(false)
+			f.out.mu.Unlock()
 			if !f.sendPaused(f.out.paused, seg) {
 				f.teardown()
 				return
@@ -288,8 +295,10 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 			closeWrite(f.app)
 			return
 		case isTimeout(err) && f.in.pauseReq.Load():
+			f.in.mu.Lock()
 			t.Conn.SetReadDeadline(time.Time{})
 			f.in.pauseReq.Store(false)
+			f.in.mu.Unlock()
 			if !f.sendPaused(f.in.paused, seg) {
 				f.teardown()
 				return
@@ -348,8 +357,10 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 // false if the pump ended instead (or did not stop in time; it is then resumed
 // as soon as it does stop).
 func (f *RawFlow) pause(d *dir, kick func(), deadline time.Time) (count int64, ok bool) {
+	d.mu.Lock()
 	d.pauseReq.Store(true)
 	kick()
+	d.mu.Unlock()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {

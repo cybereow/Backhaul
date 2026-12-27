@@ -558,3 +558,61 @@ func BenchmarkNativeSpliceGateVsStdlib(b *testing.B) {
 		runGateSmallChunkBench(b, true)
 	})
 }
+
+func TestSplicePipeDisabledFallsBackToReadWrite(t *testing.T) {
+	usable, actual := probeSplicePipe()
+	if actual <= 0 {
+		t.Fatalf("probeSplicePipe returned non-positive actual size: %d", actual)
+	}
+	if usable != (actual >= minSplicePipeSize()) {
+		t.Fatalf("probeSplicePipe mismatch: usable=%v actual=%d min=%d", usable, actual, minSplicePipeSize())
+	}
+
+	prev := testSplicePipeUsable.Swap(-1)
+	defer testSplicePipeUsable.Store(prev)
+
+	if p, err := newSplicePipe(64 << 10); err == nil || p != nil {
+		if p != nil {
+			p.Close()
+		}
+		t.Fatalf("expected newSplicePipe to fail when splice pipe is unusable, got err=%v", err)
+	}
+
+	// Verify both unbounded (limit < 0) and bounded (limit > 0) TCP-to-TCP copies
+	// succeed with exact payload integrity and zero native splice slots checked out.
+	for _, bounded := range []bool{false, true} {
+		srcApp, srcTun := tcpLoopbackPair(t)
+		dstTun, dstApp := tcpLoopbackPair(t)
+		payload := bytes.Repeat([]byte{0x3C}, 2<<20) // 2 MiB (> promoteThreshold)
+
+		errCh := make(chan error, 1)
+		go func() {
+			var err error
+			if bounded {
+				_, err = copyRawN(dstTun, srcTun, int64(len(payload)))
+			} else {
+				_, err = copyRaw(dstTun, srcTun)
+			}
+			_ = dstTun.(*net.TCPConn).CloseWrite()
+			errCh <- err
+		}()
+		go func() {
+			_, _ = srcApp.Write(payload)
+			_ = srcApp.(*net.TCPConn).CloseWrite()
+		}()
+
+		got, err := io.ReadAll(dstApp)
+		if err != nil {
+			t.Fatalf("bounded=%v read err: %v", bounded, err)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatalf("bounded=%v copy err: %v", bounded, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("bounded=%v payload mismatch: got %d bytes want %d", bounded, len(got), len(payload))
+		}
+		if slots := ActiveNativeSpliceSlots(); slots != 0 {
+			t.Fatalf("bounded=%v expected 0 native splice slots when disabled, got %d", bounded, slots)
+		}
+	}
+}

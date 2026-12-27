@@ -19,6 +19,13 @@ type healthTrackingConn struct {
 func (c *healthTrackingConn) UnderlyingConn() net.Conn { return c.Conn }
 func (c *healthTrackingConn) NetConn() net.Conn        { return c.Conn }
 
+func (c *healthTrackingConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Close()
+}
+
 func (c *healthTrackingConn) Close() error {
 	c.closeOnce.Do(func() { RecordConnTCPHealth(c.Conn) })
 	return c.Conn.Close()
@@ -78,22 +85,42 @@ func UtlsDialTLS(ctx context.Context, dialAddr string, serverName string, insecu
 // UtlsDialTLSOpts is UtlsDialTLS with optional ClientHello fragmentation for
 // paths with SNI-inspecting DPI.
 func UtlsDialTLSOpts(ctx context.Context, dialAddr string, serverName string, insecureSkipVerify bool, nextProtos []string, timeout time.Duration, keepAlive time.Duration, nodelay bool, SO_RCVBUF int, SO_SNDBUF int, mss int, fragmentHello bool) (net.Conn, error) {
-	_, port, dialer, candidates, err := prepareDialCandidates(ctx, dialAddr, "", timeout, keepAlive, SO_RCVBUF, SO_SNDBUF, mss)
+	host, port, dialer, candidates, err := prepareDialCandidates(ctx, dialAddr, "", timeout, keepAlive, SO_RCVBUF, SO_SNDBUF, mss)
 	if err != nil {
 		return nil, err
 	}
+	isHostname := host != "" && net.ParseIP(host) == nil
+
+	var overallDeadline time.Time
+	if timeout > 0 {
+		overallDeadline = time.Now().Add(timeout)
+	}
+	if d, ok := ctx.Deadline(); ok && (overallDeadline.IsZero() || d.Before(overallDeadline)) {
+		overallDeadline = d
+	}
 
 	var lastErr error
-	for _, cand := range candidates {
+	for i, cand := range candidates {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		tryCtx := ctx
 		var cancel context.CancelFunc
-		if len(candidates) > 1 && timeout > 0 {
-			perTry := min(timeout/time.Duration(len(candidates)), 3*time.Second)
-			if perTry < 2*time.Second {
-				perTry = min(timeout, 2*time.Second)
+		if !overallDeadline.IsZero() {
+			rem := time.Until(overallDeadline)
+			if rem <= 0 {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, context.DeadlineExceeded
+			}
+			left := len(candidates) - i
+			perTry := rem / time.Duration(left)
+			if left > 1 && perTry > 3*time.Second {
+				perTry = 3 * time.Second
+			}
+			if perTry <= 0 {
+				perTry = rem
 			}
 			tryCtx, cancel = context.WithTimeout(ctx, perTry)
 		}
@@ -103,7 +130,7 @@ func UtlsDialTLSOpts(ctx context.Context, dialAddr string, serverName string, in
 			if cancel != nil {
 				cancel()
 			}
-			if ctx.Err() == nil && len(candidates) > 1 {
+			if ctx.Err() == nil && (len(candidates) > 1 || isHostname) {
 				defaultIPHealth.recordFailure(cand.String(), max(timeout, 15*time.Second), time.Now())
 			}
 			lastErr = dialErr

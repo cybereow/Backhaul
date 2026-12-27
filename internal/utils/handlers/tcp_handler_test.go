@@ -335,3 +335,74 @@ func TestTCPConnectionHandlerWritesProxyProtocol(t *testing.T) {
 		t.Fatalf("sniffer recorded %d bytes, want %d", got, wantTotal)
 	}
 }
+
+type fastPathTrapConn struct {
+	net.Conn
+	r             io.Reader
+	w             *bytes.Buffer
+	maxReadBuf    int
+	writeToCalled bool
+	readFromCalls int
+}
+
+func (c *fastPathTrapConn) Read(p []byte) (int, error) {
+	if len(p) > c.maxReadBuf {
+		c.maxReadBuf = len(p)
+	}
+	return c.r.Read(p)
+}
+
+func (c *fastPathTrapConn) Write(p []byte) (int, error) {
+	return c.w.Write(p)
+}
+
+func (c *fastPathTrapConn) WriteTo(w io.Writer) (int64, error) {
+	c.writeToCalled = true
+	return io.Copy(w, c.r)
+}
+
+func (c *fastPathTrapConn) ReadFrom(r io.Reader) (int64, error) {
+	c.readFromCalls++
+	return io.Copy(c.w, r)
+}
+
+// TestPooledCopyNoSpliceMasksFastPaths verifies that PooledCopyNoSplice and
+// pooledCopyN hide both io.ReaderFrom and io.WriterTo so io.CopyBuffer always
+// uses the shared 64 KiB buffer and cannot bypass splicePipeUsable().
+func TestPooledCopyNoSpliceMasksFastPaths(t *testing.T) {
+	payload := make([]byte, copyBufferSize+12345)
+	rand.Read(payload)
+
+	src := &fastPathTrapConn{r: bytes.NewReader(payload)}
+	dst := &fastPathTrapConn{w: &bytes.Buffer{}}
+	n, err := PooledCopyNoSplice(dst, src)
+	if err != nil {
+		t.Fatalf("PooledCopyNoSplice: %v", err)
+	}
+	if n != int64(len(payload)) || !bytes.Equal(dst.w.Bytes(), payload) {
+		t.Fatalf("PooledCopyNoSplice transferred %d bytes (match=%v), want %d", n, bytes.Equal(dst.w.Bytes(), payload), len(payload))
+	}
+	if src.writeToCalled || dst.readFromCalls > 0 {
+		t.Fatalf("PooledCopyNoSplice leaked fast path: writeTo=%v readFrom=%d", src.writeToCalled, dst.readFromCalls)
+	}
+	if src.maxReadBuf != copyBufferSize {
+		t.Fatalf("PooledCopyNoSplice read buf=%d, want %d", src.maxReadBuf, copyBufferSize)
+	}
+
+	limit := int64(copyBufferSize + 4321)
+	srcN := &fastPathTrapConn{r: bytes.NewReader(payload)}
+	dstN := &fastPathTrapConn{w: &bytes.Buffer{}}
+	n2, err := pooledCopyN(dstN, srcN, limit)
+	if err != nil {
+		t.Fatalf("pooledCopyN: %v", err)
+	}
+	if n2 != limit || !bytes.Equal(dstN.w.Bytes(), payload[:limit]) {
+		t.Fatalf("pooledCopyN transferred %d bytes, want %d", n2, limit)
+	}
+	if srcN.writeToCalled || dstN.readFromCalls > 0 {
+		t.Fatalf("pooledCopyN leaked fast path: writeTo=%v readFrom=%d", srcN.writeToCalled, dstN.readFromCalls)
+	}
+	if srcN.maxReadBuf != copyBufferSize {
+		t.Fatalf("pooledCopyN read buf=%d, want %d", srcN.maxReadBuf, copyBufferSize)
+	}
+}

@@ -28,3 +28,11 @@ func setRecvBufForce(fd int, size int) error {
 func setSendBufForce(fd int, size int) error {
 	return nil
 }
+
+func setWindowClamp(fd int, size int) error {
+	return nil
+}
+
+func setNotSentLowat(fd int, size int) error {
+	return nil
+}

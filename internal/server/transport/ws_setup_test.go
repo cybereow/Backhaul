@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -422,5 +423,202 @@ func TestWSSetupRetryPreservesOriginalExpiry(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("handleLoop did not return after cancel")
+	}
+}
+
+func TestSocketMemoryBudget(t *testing.T) {
+	if r, s := socketMemoryBudget(0, 50<<20, 10); r != 0 || s != 0 {
+		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
+	}
+	const podLimit = 200 << 20
+	// Low memory usage (<= 50% of limit), even with many idle flows: sendLowat stays 0
+	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 100)
+	if sLow != 0 || rLow <= 1<<20 {
+		t.Fatalf("low-pressure budget = (%d, %d), want r > 1 MiB and s == 0", rLow, sLow)
+	}
+	// High memory usage (> 50% of limit) + many sockets: both directions tighten (< 512 KB)
+	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
+	if rHigh >= 512<<10 || sHigh >= 512<<10 || rHigh < 64<<10 || sHigh != rHigh {
+		t.Fatalf("high-pressure budget out of range: r=%d s=%d", rHigh, sHigh)
+	}
+	// Exhausted memory: clamped to 64 KiB TCP minimum window floor
+	rMin, sMin := socketMemoryBudget(podLimit, podLimit+10<<20, 50)
+	if rMin != 64<<10 || sMin != 64<<10 {
+		t.Fatalf("exhausted memory budget = (%d, %d), want (65536, 65536)", rMin, sMin)
+	}
+}
+
+func TestChannelHandlerExitsOnReadEOF(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	s.parentctx = s.ctx
+	s.gen = newWsGeneration(s.ctx)
+	s.config.Heartbeat = 5 * time.Second
+	s.reqNewConnChan = make(chan struct{}, 4)
+
+	clientConn, serverConn := makeWsConnPair(t)
+	s.controlMu.Lock()
+	s.controlChannel = serverConn
+	s.controlMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.channelHandler(s.gen, serverConn)
+	}()
+
+	// Close the client side: channelHandler must exit promptly instead of
+	// staying alive as a zombie reading from reqNewConnChan.
+	_ = clientConn.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("channelHandler did not exit after control channel EOF")
+	}
+
+	// Verify a subsequent reqNewConnChan signal is not stolen.
+	s.reqNewConnChan <- struct{}{}
+	select {
+	case <-s.reqNewConnChan:
+	default:
+		t.Fatal("reqNewConnChan signal was unexpectedly consumed")
+	}
+}
+
+func TestPruneRetiredTunnels(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	g := newWsGeneration(s.ctx)
+
+	tunnelCh := make(chan TunnelChannel, 4)
+
+	_, r1 := makeWsConnPair(t)
+	_, r2 := makeWsConnPair(t)
+	_, l1 := makeWsConnPair(t)
+	_, l2 := makeWsConnPair(t)
+
+	for _, c := range []*network.WebSocketConn{r1, r2, l1, l2} {
+		if !g.own(c) {
+			t.Fatal("expected g.own to succeed")
+		}
+	}
+
+	retFlag1 := &atomic.Bool{}
+	retFlag1.Store(true)
+	retFlag2 := &atomic.Bool{}
+	retFlag2.Store(true)
+
+	tunnelCh <- TunnelChannel{conn: r1, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: retFlag1}
+	tunnelCh <- TunnelChannel{conn: l1, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+	tunnelCh <- TunnelChannel{conn: r2, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: retFlag2}
+	tunnelCh <- TunnelChannel{conn: l2, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+
+	pruned := s.pruneRetiredTunnels(g, tunnelCh)
+	if pruned != 2 {
+		t.Fatalf("pruned = %d, want 2", pruned)
+	}
+	if len(tunnelCh) != 2 {
+		t.Fatalf("len(tunnelCh) = %d, want 2", len(tunnelCh))
+	}
+
+	var kept []*network.WebSocketConn
+	for len(tunnelCh) > 0 {
+		tc := <-tunnelCh
+		if tc.isRetired() {
+			t.Fatal("retired tunnel remained in tunnelCh after prune")
+		}
+		kept = append(kept, tc.conn)
+	}
+	if len(kept) != 2 || kept[0] != l1 || kept[1] != l2 {
+		t.Fatalf("unexpected kept connections: %v", kept)
+	}
+
+	g.mu.Lock()
+	_, r1Owned := g.owned[r1]
+	_, r2Owned := g.owned[r2]
+	_, l1Owned := g.owned[l1]
+	_, l2Owned := g.owned[l2]
+	g.mu.Unlock()
+	if r1Owned || r2Owned {
+		t.Fatalf("retired connections still owned by generation: r1=%v r2=%v", r1Owned, r2Owned)
+	}
+	if !l1Owned || !l2Owned {
+		t.Fatalf("live connections lost from generation: l1=%v l2=%v", l1Owned, l2Owned)
+	}
+
+	// Verify keepAlive rotation prunes the retired tombstone and releases ownership.
+	s.config.MaxConnAge = 40 * time.Millisecond
+	s.config.Heartbeat = time.Hour
+	s.tunnelChannel = make(chan TunnelChannel, 4)
+	s.reqNewConnChan = make(chan struct{}, 4)
+
+	_, rotConn := makeWsConnPair(t)
+	_, replConn := makeWsConnPair(t)
+	if !g.own(rotConn) || !g.own(replConn) {
+		t.Fatal("expected g.own to succeed")
+	}
+	tc := TunnelChannel{conn: rotConn, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+	repl := TunnelChannel{conn: replConn, ping: make(chan struct{}), mu: &sync.Mutex{}, retired: &atomic.Bool{}}
+	s.tunnelChannel <- tc
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.keepAlive(g, &tc)
+	}()
+
+	select {
+	case <-s.reqNewConnChan:
+		s.tunnelChannel <- repl
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepAlive did not request a replacement connection")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepAlive did not retire and exit within timeout")
+	}
+
+	if len(s.tunnelChannel) != 1 {
+		t.Fatalf("len(s.tunnelChannel) = %d after rotation, want 1 (replacement only)", len(s.tunnelChannel))
+	}
+	remaining := <-s.tunnelChannel
+	if remaining.conn != replConn || remaining.isRetired() {
+		t.Fatalf("expected live replacement connection in tunnelChannel, got retired=%v", remaining.isRetired())
+	}
+	g.mu.Lock()
+	_, rotOwned := g.owned[rotConn]
+	_, replOwned := g.owned[replConn]
+	g.mu.Unlock()
+	if rotOwned {
+		t.Fatal("rotated connection still owned by generation")
+	}
+	if !replOwned {
+		t.Fatal("replacement connection lost from generation")
+	}
+}
+
+func TestClaimRawTunnelWithoutRequestNewDoesNotSpamReqChan(t *testing.T) {
+	s, cancel := setupWsTransport(t)
+	defer cancel()
+	g := newWsGeneration(s.ctx)
+	s.tunnelChannel = make(chan TunnelChannel, 4)
+	s.reqNewConnChan = make(chan struct{}, 4)
+
+	// With requestNew=false and an empty pool, reqNewConnChan must stay empty.
+	if _, err := s.claimRawTunnelWithGenOpts(s.ctx, g, 30*time.Millisecond, false); err == nil {
+		t.Fatal("expected error from empty tunnelChannel")
+	}
+	if len(s.reqNewConnChan) != 0 {
+		t.Fatalf("len(reqNewConnChan) = %d with requestNew=false, want 0", len(s.reqNewConnChan))
+	}
+
+	// With requestNew=true, it emits exactly one request.
+	if _, err := s.claimRawTunnelWithGenOpts(s.ctx, g, 30*time.Millisecond, true); err == nil {
+		t.Fatal("expected error from empty tunnelChannel")
+	}
+	if len(s.reqNewConnChan) != 1 {
+		t.Fatalf("len(reqNewConnChan) = %d with requestNew=true, want 1", len(s.reqNewConnChan))
 	}
 }

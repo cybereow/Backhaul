@@ -580,3 +580,48 @@ func TestHalfCloseAcceptsLegacyFullRecord(t *testing.T) {
 		t.Fatalf("read %d bytes, err %v; want the 32768-byte legacy record", len(got), err)
 	}
 }
+
+func TestHalfCloseRawSwitchHandoff(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	wr := newHalfCloseConn(a)
+	rd := newHalfCloseConn(b)
+
+	go func() {
+		_, _ = wr.Write([]byte("framed-"))
+		raw, err := wr.SwitchSendToRaw()
+		if err != nil {
+			t.Errorf("SwitchSendToRaw: %v", err)
+			return
+		}
+		if err := wr.SendAck(42); err == nil {
+			t.Errorf("expected SendAck after SwitchSendToRaw to fail")
+		}
+		_, _ = raw.Write([]byte("rawtail"))
+		_ = wr.CloseWrite()
+	}()
+
+	buf := make([]byte, 32)
+	var framedGot []byte
+	for {
+		n, err := rd.Read(buf)
+		if n > 0 {
+			framedGot = append(framedGot, buf[:n]...)
+		}
+		if err != nil {
+			if !errors.Is(err, ErrHalfCloseRawSwitch) {
+				t.Fatalf("expected ErrHalfCloseRawSwitch, got %v", err)
+			}
+			break
+		}
+	}
+	if string(framedGot) != "framed-" {
+		t.Fatalf("framedGot = %q, want %q", framedGot, "framed-")
+	}
+	rawTail, err := io.ReadAll(rd.RawConn())
+	if err != nil || string(rawTail) != "rawtail" {
+		t.Fatalf("rawTail = (%q, %v), want (%q, nil)", rawTail, err, "rawtail")
+	}
+}

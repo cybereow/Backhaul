@@ -268,7 +268,7 @@ func TestWSEndpointDialPaths(t *testing.T) {
 		}
 
 		c.ctx = ctx
-		c.backoff.reset()
+		c.gov.reset()
 		c.tunnelDialer()
 		if live.count("/tunnel/") != 1 {
 			t.Fatalf("live tunnel dials = %d, want 1", live.count("/tunnel/"))

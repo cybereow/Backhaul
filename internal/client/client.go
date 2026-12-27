@@ -146,6 +146,7 @@ func (c *Client) Start() {
 			DialTimeOut:      time.Duration(c.config.DialTimeout) * time.Second,
 			ConnPoolSize:     c.config.ConnectionPool,
 			ConnPoolMax:      c.config.ConnectionPoolMax,
+			MaxDialRate:      c.config.MaxDialRate,
 			RawProbeInterval: rawProbeInterval,
 			ResumeWindow:     time.Duration(c.config.ResumeWindow) * time.Second,
 			Token:            c.config.Token,

@@ -16,6 +16,33 @@ import (
 	"github.com/musix/backhaul/config"
 )
 
+// DialHTTPError wraps a non-101 HTTP upgrade rejection with its status code
+// and any Retry-After duration returned by the server/CDN.
+type DialHTTPError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Err        error
+}
+
+func (e *DialHTTPError) Error() string { return e.Err.Error() }
+func (e *DialHTTPError) Unwrap() error { return e.Err }
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
 // ErrMuxFramingNotNegotiated is returned by a dial that asked for standards
 // framed mux (WithMuxFraming) when the server did not confirm the
 // MuxSubprotocol. There is no fallback to raw mode: the caller must surface it.
@@ -214,12 +241,27 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 		dialer.Protocols = []string{muxProto}
 	}
 
+	var retryAfter time.Duration
+	dialer.OnHeader = func(key, value []byte) error {
+		if strings.EqualFold(string(key), "Retry-After") {
+			if d := parseRetryAfter(string(value)); d > 0 {
+				retryAfter = d
+			}
+		}
+		return nil
+	}
+
 	// Dial to the WebSocket server
 	conn, br, hs, err := dialer.Dial(ctx, wsURL)
 	if err != nil {
 		if muxFraming && errors.Is(err, ws.ErrHandshakeBadSubProtocol) {
 			// The server selected some other subprotocol than the one offered.
 			err = ErrMuxFramingNotNegotiated
+		} else {
+			var se ws.StatusError
+			if errors.As(err, &se) {
+				err = &DialHTTPError{StatusCode: int(se), RetryAfter: retryAfter, Err: err}
+			}
 		}
 		return nil, fmt.Errorf("websocket dial failed: %w", err)
 	}

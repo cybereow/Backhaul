@@ -126,3 +126,20 @@ func TestSocketBufferCap(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryUsage(t *testing.T) {
+	dir := t.TempDir()
+	old := root
+	root = dir
+	t.Cleanup(func() { root = old })
+
+	if got := MemoryUsage(); got != 0 {
+		t.Fatalf("empty cgroup MemoryUsage() = %d, want 0", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "memory.current"), []byte("42424242\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := MemoryUsage(); got != 42424242 {
+		t.Fatalf("MemoryUsage() = %d, want 42424242", got)
+	}
+}

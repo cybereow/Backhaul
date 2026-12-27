@@ -119,14 +119,20 @@ func (s *WsTransport) claimRawTunnel(ctx context.Context, wait time.Duration) (*
 }
 
 func (s *WsTransport) claimRawTunnelWithGen(ctx context.Context, g *wsGeneration, wait time.Duration) (*TunnelChannel, error) {
+	return s.claimRawTunnelWithGenOpts(ctx, g, wait, true)
+}
+
+func (s *WsTransport) claimRawTunnelWithGenOpts(ctx context.Context, g *wsGeneration, wait time.Duration, requestNew bool) (*TunnelChannel, error) {
 	deadline := time.Now().Add(wait)
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 
-	// Ask the client for a replacement up front: the pool may be empty or aged.
-	select {
-	case s.reqNewConnChan <- struct{}{}:
-	default:
+	if requestNew {
+		// Ask the client for a replacement up front: the pool may be empty or aged.
+		select {
+		case s.reqNewConnChan <- struct{}{}:
+		default:
+		}
 	}
 
 	maxAge := s.config.MaxConnAge

@@ -137,6 +137,7 @@ type PumpSwapper struct {
 	resumeFrom   uint64   // the peer's received offset: replay starts there
 	resumeWindow time.Duration
 	resumes      uint64
+	inResume     atomic.Int32 // >0 while ResumeFinish is still using the new tunnel
 
 	upAck     chan struct{} // closed when the upload pump acks the freeze
 	installCh chan struct{} // closed by Install

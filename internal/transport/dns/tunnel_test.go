@@ -574,8 +574,11 @@ func (c *stallConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	cp := append([]byte(nil), p...)
 	time.AfterFunc(c.delay, func() {
-		_, _ = c.PacketConn.WriteTo(cp, addr)
+		// Decrement before releasing the UDP reply so the client receiving the
+		// reply and immediately sending its next query cannot race ahead of the
+		// decrement and transiently overcount pending by +1.
 		c.pending.Add(-1)
+		_, _ = c.PacketConn.WriteTo(cp, addr)
 	})
 	return len(p), nil
 }

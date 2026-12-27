@@ -180,7 +180,7 @@ func (p *PumpSwapper) lingerForAcks() {
 	defer deadline.Stop()
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
-	for !p.replay.settled() {
+	for !p.replay.settled() || p.inResume.Load() > 0 {
 		select {
 		case <-tick.C:
 		case <-deadline.C:
@@ -337,6 +337,12 @@ func (p *PumpSwapper) ResumeFinish(tunnel net.Conn, peerRecv uint64) error {
 		p.Abort()
 		return fmt.Errorf("resume: peer claims %d bytes received, this side retains %d..%d", peerRecv, base, end)
 	}
+	// Mark inResume BEFORE ring.ackTo / ServeAcks can make replay.settled()
+	// true, so lingerForAcks cannot exit and close tunnel while ResumeFinish
+	// is still running replayTo / closeWriteErr on it.
+	p.inResume.Add(1)
+	defer p.inResume.Add(-1)
+
 	ring.ackTo(peerRecv) // what the peer already has need not be kept
 
 	p.cur, p.upDst = tunnel, tunnel

@@ -334,6 +334,7 @@ func TestRawOffloadPropagatesToReverseDirectionAndFiresCallbackOnce(t *testing.T
 	if err := pB.EnableReplay(256 << 10); err != nil {
 		t.Fatal(err)
 	}
+	pA.rawOffloadMinWin = 1
 	pA.EnableRawSpliceOffload()
 	pB.EnableRawSpliceOffload()
 
@@ -460,4 +461,100 @@ func TestRawOffloadOnReplaySaturationRequiresPeerAck(t *testing.T) {
 		}
 		t.Fatal("expected flow to offload after replay ring saturation on live ACKed path")
 	})
+}
+
+func TestReplayRingGrowthDoesNotPrematurelyOffload(t *testing.T) {
+	const limit = 256 << 10
+	ctx, _ := testCtx(t)
+	a0, b0 := tunnelPair(t, true)
+	ua, appA := tcpConnPair(t)
+	pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+	if err := pA.EnableReplay(limit); err != nil {
+		t.Fatal(err)
+	}
+	growFired := make(chan struct{})
+	var growOnce sync.Once
+	pA.SetReplayGrower(func(cur int) int {
+		if cur < 1<<20 {
+			growOnce.Do(func() { close(growFired) })
+			return cur * 2
+		}
+		return cur
+	})
+	pA.EnableRawSpliceOffload()
+	pA.Start()
+
+	go func() {
+		buf := make([]byte, 32<<10)
+		for {
+			if _, err := b0.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Send initial 64 KiB and ACK it so firstOffset > 0.
+	go ua.Write(genPayload(64 << 10))
+	sendDeadline := time.Now().Add(2 * time.Second)
+	for pA.replay.ring.end() < 64<<10 {
+		if time.Now().After(sendDeadline) {
+			t.Fatal("timed out waiting for initial 64 KiB to enter replay ring")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	_ = b0.(ackConn).SendAck(64 << 10)
+	ackDeadline := time.Now().Add(2 * time.Second)
+	for pA.replay.ring.firstOffset() < 64<<10 {
+		if time.Now().After(ackDeadline) {
+			t.Fatal("timed out waiting for initial 64 KiB ACK to be processed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Send 300 KiB (< 1 MiB offload threshold, > 256 KiB initial ring) so the ring grows instead of offloading.
+	go ua.Write(genPayload(300 << 10))
+	select {
+	case <-growFired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for replay ring grow signal")
+	}
+	_ = b0.(ackConn).SendAck(pA.replay.ring.end())
+
+	time.Sleep(50 * time.Millisecond)
+	if got := pA.replay.ring.getLimit(); got <= limit {
+		t.Fatalf("expected replay ring limit to grow above %d, got %d", limit, got)
+	}
+	if pA.RawOffloaded() {
+		t.Fatal("flow offloaded prematurely while replay ring was still able to grow")
+	}
+}
+
+func TestTransientBurstDoesNotPrematurelyOffload(t *testing.T) {
+	ctx, _ := testCtx(t)
+	a0, b0 := tunnelPair(t, true)
+	ua, appA := tcpConnPair(t)
+	ub, appB := tcpConnPair(t)
+
+	pA := NewPromotablePump(ctx, false, appA, a0, testLogger(), testUsage(t), 0, false)
+	pB := NewPromotablePump(ctx, false, appB, b0, testLogger(), testUsage(t), 0, false)
+	if err := pA.EnableReplay(4 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := pB.EnableReplay(4 << 20); err != nil {
+		t.Fatal(err)
+	}
+	pA.EnableRawSpliceOffload()
+	pB.EnableRawSpliceOffload()
+	pA.Start()
+	pB.Start()
+
+	// Single 2 MiB burst within one 500ms window must NOT disable replay/rotation.
+	burst := genPayload(2 << 20)
+	go ua.Write(burst)
+	if got := readExact(t, ub, len(burst)); !bytes.Equal(got, burst) {
+		t.Fatal("burst payload differs")
+	}
+	if pA.RawOffloaded() || pB.RawOffloaded() {
+		t.Fatalf("transient 2 MiB burst offloaded prematurely: A=%v B=%v", pA.RawOffloaded(), pB.RawOffloaded())
+	}
 }

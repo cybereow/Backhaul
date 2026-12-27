@@ -115,6 +115,7 @@ type ClientConfig struct {
 	DNSNoHedge           bool          `toml:"dns_no_hedge"`       // dnsmux: disable hedging (extra exchange when one stalls)
 	DNSWorkers           int           `toml:"dns_workers"`        // dnsmux: DNS queries in flight per tunnel connection (default 16)
 	TLSVerify            bool          `toml:"tls_verify"`         // wss/wssmux: verify the server's TLS certificate. Enabled by default; set to false for self-signed setups.
+	TLSFragment          bool          `toml:"tls_fragment"`       // wss/wssmux: fragment the TLS ClientHello record across small TCP segments for DPI resistance. Default false.
 	Raw                  bool          `toml:"raw"`                // ws/wss client: probe for and carry opt-in raw (splice) flows when server also sets raw = true. Default false (no /rawprobe connections are made).
 	AutoLimit            bool          `toml:"auto_limit"`         // Opt-in container resource clamping: auto-scales GOMAXPROCS/GOMEMLIMIT from cgroup limits, scales replay/grant budgets, and enables smux dynamic rate-based stream window granting. Default false.
 }

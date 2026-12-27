@@ -49,21 +49,80 @@ func attemptTcpDialer(
 	mss int,
 ) (*net.TCPConn, error) {
 
-	host, port, err := net.SplitHostPort(remoteAddress)
+	host, port, dialer, candidates, err := prepareDialCandidates(ctx, remoteAddress, localSrc, timeout, keepAlive, SO_RCVBUF, SO_SNDBUF, mss)
 	if err != nil {
-		return nil, fmt.Errorf("DNS resolution: %v", err)
+		return nil, err
+	}
+	if len(candidates) == 1 {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(candidates[0].String(), port))
+		if err != nil {
+			if ip := net.ParseIP(host); ip == nil && ctx.Err() == nil {
+				defaultIPHealth.recordFailure(candidates[0].String(), max(timeout*4, 60*time.Second), time.Now())
+			}
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip == nil {
+			defaultIPHealth.recordSuccess(candidates[0].String())
+		}
+		return finishTCPConn(conn, nodelay)
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		dialCtx := ctx
+		var cancel context.CancelFunc
+		if timeout > 0 {
+			perTry := min(timeout/time.Duration(len(candidates)), 2*time.Second)
+			if perTry < 1500*time.Millisecond {
+				perTry = min(timeout, 1500*time.Millisecond)
+			}
+			dialCtx, cancel = context.WithTimeout(ctx, perTry)
+		}
+		conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(cand.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			defaultIPHealth.recordSuccess(cand.String())
+			return finishTCPConn(conn, nodelay)
+		}
+		if ctx.Err() == nil {
+			cooldownBase := max(timeout*4, 60*time.Second)
+			defaultIPHealth.recordFailure(cand.String(), cooldownBase, time.Now())
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func prepareDialCandidates(
+	ctx context.Context,
+	remoteAddress string,
+	localSrc string,
+	timeout time.Duration,
+	keepAlive time.Duration,
+	SO_RCVBUF int,
+	SO_SNDBUF int,
+	mss int,
+) (host, port string, dialer *net.Dialer, candidates []net.IPAddr, err error) {
+	host, port, err = net.SplitHostPort(remoteAddress)
+	if err != nil {
+		return "", "", nil, nil, fmt.Errorf("DNS resolution: %v", err)
 	}
 
 	var localTCPAddr *net.TCPAddr
 	if localSrc != "" {
 		localTCPAddr, err = net.ResolveTCPAddr("tcp", localSrc)
 		if err != nil {
-			return nil, fmt.Errorf("failed to resolve local address: %v", err)
+			return "", "", nil, nil, fmt.Errorf("failed to resolve local address: %v", err)
 		}
 	}
 
 	// Options
-	dialer := &net.Dialer{
+	dialer = &net.Dialer{
 		Control: func(network, address string, s syscall.RawConn) error {
 			err := ReusePortControl(network, address, s)
 			if err != nil {
@@ -122,57 +181,18 @@ func attemptTcpDialer(
 		LocalAddr:       localTCPAddr,
 	}
 
-	// Fast path for literal IPs (including loopback).
 	if ip := net.ParseIP(host); ip != nil {
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
-		if err != nil {
-			return nil, err
-		}
-		return finishTCPConn(conn, nodelay)
+		return host, port, dialer, []net.IPAddr{{IP: ip}}, nil
 	}
 
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil || len(ips) == 0 {
-		return nil, fmt.Errorf("DNS resolution: %v", err)
+		return "", "", nil, nil, fmt.Errorf("DNS resolution: %v", err)
 	}
 	if len(ips) == 1 {
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), port))
-		if err != nil {
-			return nil, err
-		}
-		return finishTCPConn(conn, nodelay)
+		return host, port, dialer, ips, nil
 	}
-
-	candidates := defaultIPHealth.orderIPs(ips, time.Now())
-	var lastErr error
-	for _, cand := range candidates {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		dialCtx := ctx
-		var cancel context.CancelFunc
-		if len(candidates) > 1 && timeout > 0 {
-			perTry := min(timeout/time.Duration(len(candidates)), 2*time.Second)
-			if perTry < 1500*time.Millisecond {
-				perTry = min(timeout, 1500*time.Millisecond)
-			}
-			dialCtx, cancel = context.WithTimeout(ctx, perTry)
-		}
-		conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(cand.String(), port))
-		if cancel != nil {
-			cancel()
-		}
-		if err == nil {
-			defaultIPHealth.recordSuccess(cand.String())
-			return finishTCPConn(conn, nodelay)
-		}
-		if ctx.Err() == nil {
-			cooldownBase := max(timeout*4, 60*time.Second)
-			defaultIPHealth.recordFailure(cand.String(), cooldownBase, time.Now())
-		}
-		lastErr = err
-	}
-	return nil, lastErr
+	return host, port, dialer, defaultIPHealth.orderIPs(ips, time.Now()), nil
 }
 
 func finishTCPConn(conn net.Conn, nodelay bool) (*net.TCPConn, error) {

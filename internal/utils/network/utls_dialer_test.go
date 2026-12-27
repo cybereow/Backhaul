@@ -212,7 +212,8 @@ func TestTLSVerificationHelper(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		fmt.Printf("RESULT:ok:%s\n", conn.(*utls.UConn).ConnectionState().NegotiatedProtocol)
+		uConn := conn.(*healthTrackingConn).UnderlyingConn().(*utls.UConn)
+		fmt.Printf("RESULT:ok:%s\n", uConn.ConnectionState().NegotiatedProtocol)
 	case string(config.WSS), string(config.WSSMUX):
 		conn, err := WebSocketDialer(ctx, host, edge, "/ws", 5*time.Second, 0, true, "test-token", "test-agent", config.TransportType(mode), 1, 0, 0, 0, true)
 		if err != nil {
@@ -260,7 +261,8 @@ func TestUtlsVerification(t *testing.T) {
 	t.Run("explicit opt-out accepts untrusted CA", func(t *testing.T) {
 		conn, err := UtlsDialTLS(context.Background(), untrusted.addr, "localhost", true, alpn, 5*time.Second, 0, true, 0, 0, 0)
 		require.NoError(t, err)
-		require.Equal(t, "http/1.1", conn.(*utls.UConn).ConnectionState().NegotiatedProtocol)
+		uConn := conn.(*healthTrackingConn).UnderlyingConn().(*utls.UConn)
+		require.Equal(t, "http/1.1", uConn.ConnectionState().NegotiatedProtocol)
 		conn.Close()
 	})
 
@@ -336,4 +338,69 @@ func TestWebSocketTLSVerification(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestUtlsDialTLSResumesSession(t *testing.T) {
+	ca, caKey := newTestCA(t, "resume test CA")
+	srv := startTLSServer(t, newTestLeaf(t, ca, caKey))
+	alpn := []string{"http/1.1"}
+
+	// First dial performs full handshake and receives a TLS 1.3 NewSessionTicket.
+	c1, err := UtlsDialTLS(context.Background(), srv.addr, "localhost", true, alpn, 5*time.Second, 0, true, 0, 0, 0)
+	require.NoError(t, err)
+	// Read once or wait briefly so the server's post-handshake NewSessionTicket arrives.
+	_ = c1.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	var tmp [1]byte
+	_, _ = c1.Read(tmp[:])
+	c1.Close()
+
+	// Second dial to the same serverName/addr must resume from sessionCache.
+	c2, err := UtlsDialTLS(context.Background(), srv.addr, "localhost", true, alpn, 5*time.Second, 0, true, 0, 0, 0)
+	require.NoError(t, err)
+	defer c2.Close()
+	u2 := c2.(*healthTrackingConn).UnderlyingConn().(*utls.UConn)
+	require.True(t, u2.ConnectionState().DidResume, "expected second UtlsDialTLS handshake to resume TLS session")
+}
+
+type recordWritesConn struct {
+	net.Conn
+	writes [][]byte
+}
+
+func (c *recordWritesConn) Write(p []byte) (int, error) {
+	cp := append([]byte(nil), p...)
+	c.writes = append(c.writes, cp)
+	return len(p), nil
+}
+
+func TestClientHelloFragmentConnSplitsFirstWriteOnly(t *testing.T) {
+	rec := &recordWritesConn{}
+	fc := &clientHelloFragmentConn{Conn: rec}
+
+	hello := make([]byte, 120)
+	hello[0] = 0x16
+	hello[1] = 0x03
+	hello[2] = 0x01
+	for i := 3; i < len(hello); i++ {
+		hello[i] = byte(i)
+	}
+	n, err := fc.Write(hello)
+	require.NoError(t, err)
+	require.Equal(t, len(hello), n)
+	require.Greater(t, len(rec.writes), 1, "expected ClientHello to be fragmented across multiple writes")
+
+	var reassembled []byte
+	for _, w := range rec.writes {
+		reassembled = append(reassembled, w...)
+	}
+	require.Equal(t, hello, reassembled)
+
+	// Subsequent writes must pass through unfragmented in a single Write call.
+	before := len(rec.writes)
+	next := []byte("application-data-write")
+	n2, err := fc.Write(next)
+	require.NoError(t, err)
+	require.Equal(t, len(next), n2)
+	require.Equal(t, before+1, len(rec.writes))
+	require.Equal(t, next, rec.writes[before])
 }

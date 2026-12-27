@@ -392,6 +392,7 @@ type WsMuxConfig struct {
 	SO_SNDBUF            int
 	MSS                  int
 	TLSVerify            bool // wssmux: verify the server certificate during the TLS handshake
+	TLSFragment          bool // wssmux: fragment the TLS ClientHello record across small TCP segments
 	StealthHandshake     bool // mux_stealth_handshake: token-derived subprotocol/capability names instead of the project-named ones; the server accepts both
 	WSFraming            bool // mux_ws_framing: standards-framed legs, fail loudly if the server does not confirm backhaul-mux-v1; false = legacy raw
 	AutoLimit            bool // auto_limit: opt-in smux dynamic rate-based stream window granting
@@ -454,6 +455,9 @@ func (c *WsMuxTransport) dialOptions() []network.DialOption {
 	}
 	if c.config.WSFraming {
 		opts = append(opts, network.WithMuxFraming())
+	}
+	if c.config.TLSFragment {
+		opts = append(opts, network.WithTLSFragment())
 	}
 	return opts
 }

@@ -85,12 +85,14 @@ func TCPDeliveryInfo(c net.Conn) (d TCPDelivery, ok bool) {
 // connection was opened; a caller wanting a rate takes the difference of two looks.
 type TCPPath struct {
 	RTT           time.Duration // smoothed round-trip time
+	RTTVar        time.Duration // smoothed round-trip time variation (jitter)
 	NotSent       uint32        // bytes in the send queue TCP has not sent yet
 	Unacked       uint32        // segments sent and not yet acknowledged
 	Cwnd          uint32        // congestion window, in segments
 	MSS           uint32        // segment size
 	DeliveryRate  uint64        // bytes per second, the latest sample
 	Retrans       uint32        // segments retransmitted, in total
+	DataSegsOut   uint32        // data segments transmitted, in total
 	BytesAcked    uint64
 	BytesRecv     uint64
 	Busy          time.Duration // time with data waiting to be sent or acknowledged
@@ -117,12 +119,14 @@ func TCPPathInfo(c net.Conn) (p TCPPath, ok bool) {
 		}
 		p = TCPPath{
 			RTT:           time.Duration(info.Rtt) * time.Microsecond,
+			RTTVar:        time.Duration(info.Rttvar) * time.Microsecond,
 			NotSent:       info.Notsent_bytes,
 			Unacked:       info.Unacked,
 			Cwnd:          info.Snd_cwnd,
 			MSS:           info.Snd_mss,
 			DeliveryRate:  info.Delivery_rate,
 			Retrans:       info.Total_retrans,
+			DataSegsOut:   info.Data_segs_out,
 			BytesAcked:    info.Bytes_acked,
 			BytesRecv:     info.Bytes_received,
 			Busy:          time.Duration(info.Busy_time) * time.Microsecond,

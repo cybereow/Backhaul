@@ -161,6 +161,7 @@ func (c *Client) Start() {
 			SO_SNDBUF:        c.config.SO_SNDBUF,
 			MSS:              c.config.MSS,
 			TLSVerify:        c.config.TLSVerify,
+			TLSFragment:      c.config.TLSFragment,
 		}
 		if c.config.Transport == config.WSS && !c.config.TLSVerify {
 			c.logger.Warn("SECURITY: wss server certificate verification is OFF (tls_verify=false); the auth token can be harvested by an on-path party via TLS MITM. Set tls_verify=true once the server presents a verifiable certificate.")
@@ -198,6 +199,7 @@ func (c *Client) Start() {
 			EdgeIP:               c.config.EdgeIP,
 			Path:                 c.config.Path,
 			TLSVerify:            c.config.TLSVerify,
+			TLSFragment:          c.config.TLSFragment,
 			WSFraming:            c.config.MuxWSFraming,
 			StealthHandshake:     c.config.MuxStealthHandshake,
 			ResumeWindow:         time.Duration(c.config.ResumeWindow) * time.Second,

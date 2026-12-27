@@ -102,6 +102,14 @@ type WsConfig struct {
 	SO_SNDBUF        int
 	MSS              int
 	TLSVerify        bool // wss: verify the server certificate during the TLS handshake
+	TLSFragment      bool // wss: fragment the TLS ClientHello record across small TCP segments
+}
+
+func (c *WsTransport) dialOptions() []network.DialOption {
+	if c.config.TLSFragment {
+		return []network.DialOption{network.WithTLSFragment()}
+	}
+	return nil
 }
 
 // nextEndpoint returns the next entry point via atomic round-robin.
@@ -277,7 +285,7 @@ func (c *WsTransport) channelDialer() {
 			}
 			ep := c.nextEndpoint()
 			dialStart := time.Now()
-			tunnelWSConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
+			tunnelWSConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
 			rel()
 			if err != nil {
 				var wait time.Duration
@@ -606,7 +614,7 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 		ep := c.nextEndpoint()
 		dialTimeout := max(c.gov.dialTimeout(c.config.DialTimeOut), c.config.DialTimeOut/2)
 		dialStart := time.Now()
-		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", dialTimeout, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
+		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", dialTimeout, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify, c.dialOptions()...)
 		rel()
 		if err == nil {
 			c.gov.onSuccess(time.Now(), time.Since(dialStart))
@@ -793,7 +801,7 @@ func (c *WsTransport) tunnelDialer() {
 	// Dial to the tunnel server (retry=1 so dialGovernor controls retry pacing).
 	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
-	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
+	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify, c.dialOptions()...)
 	releaseGov()
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)

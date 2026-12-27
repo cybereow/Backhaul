@@ -67,3 +67,125 @@ func TestIPHealthExponentialCooldown(t *testing.T) {
 		t.Fatalf("3rd failure cooldown = %v, want 40s", got)
 	}
 }
+
+func TestRecordIPFailureParsesHostPortAndCoolsDown(t *testing.T) {
+	defaultIPHealth.recordSuccess("185.173.129.53")
+	defaultIPHealth.recordSuccess("45.135.241.131")
+	t.Cleanup(func() {
+		defaultIPHealth.recordSuccess("185.173.129.53")
+		defaultIPHealth.recordSuccess("45.135.241.131")
+	})
+
+	RecordIPFailure("185.173.129.53:443", 30*time.Second)
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("185.173.129.53")},
+		{IP: net.ParseIP("45.135.241.131")},
+	}
+	got := defaultIPHealth.orderIPs(ips, time.Now())
+	if len(got) != 1 || got[0].String() != "45.135.241.131" {
+		t.Fatalf("expected healthy sibling 45.135.241.131 after RecordIPFailure, got %v", got)
+	}
+}
+
+func TestIPHealthPrefersLowerLossIPAndStillExplores(t *testing.T) {
+	tr := newIPHealthTracker()
+	now := time.Now()
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("185.173.129.53")},
+		{IP: net.ParseIP("45.135.241.131")},
+	}
+
+	// Simulate Chabokan observations: .131 has 0.06% retrans, .53 has 25% retrans + higher jitter.
+	tr.recordTCPPath("45.135.241.131", TCPPath{
+		RTT:         78 * time.Millisecond,
+		RTTVar:      1 * time.Millisecond,
+		Retrans:     15,
+		DataSegsOut: 22926,
+	}, now)
+	tr.recordTCPPath("185.173.129.53", TCPPath{
+		RTT:         85 * time.Millisecond,
+		RTTVar:      7 * time.Millisecond,
+		Retrans:     2721,
+		DataSegsOut: 10571,
+	}, now)
+
+	// A successful TCP dial on the lossy IP must not erase its measured packet loss.
+	tr.recordSuccess("185.173.129.53")
+
+	preferredFirst := 0
+	exploredOther := 0
+	for i := 0; i < 16; i++ {
+		got := tr.orderIPs(ips, now.Add(time.Duration(i)*time.Second))
+		if len(got) != 2 {
+			t.Fatalf("expected both healthy IPs returned, got %v", got)
+		}
+		if got[0].String() == "45.135.241.131" {
+			preferredFirst++
+		} else {
+			exploredOther++
+		}
+	}
+	if preferredFirst < 11 {
+		t.Fatalf("expected low-loss IP 45.135.241.131 to be preferred most of the time, got %d/16", preferredFirst)
+	}
+	if exploredOther == 0 {
+		t.Fatalf("expected periodic exploration of secondary IP, got 0/16")
+	}
+}
+
+func TestIPHealthLossDecaysOverTime(t *testing.T) {
+	tr := newIPHealthTracker()
+	now := time.Now()
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("185.173.129.53")},
+		{IP: net.ParseIP("45.135.241.131")},
+	}
+
+	tr.recordTCPPath("45.135.241.131", TCPPath{
+		RTT:         78 * time.Millisecond,
+		RTTVar:      1 * time.Millisecond,
+		Retrans:     1,
+		DataSegsOut: 1000,
+	}, now)
+	tr.recordTCPPath("185.173.129.53", TCPPath{
+		RTT:         78 * time.Millisecond,
+		RTTVar:      1 * time.Millisecond,
+		Retrans:     250,
+		DataSegsOut: 1000,
+	}, now)
+
+	// After 20 minutes (10 half-lives), 25% loss decays below the 2% spread threshold,
+	// so pure round-robin resumes.
+	later := now.Add(20 * time.Minute)
+	first0 := tr.orderIPs(ips, later)
+	first1 := tr.orderIPs(ips, later)
+	if first0[0].String() == first1[0].String() {
+		t.Fatalf("expected round-robin to resume after loss decay, both picked %s", first0[0].String())
+	}
+}
+
+func TestIPHealthPenalizesDialFailRate(t *testing.T) {
+	tr := newIPHealthTracker()
+	now := time.Now()
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("45.135.241.131")},
+		{IP: net.ParseIP("185.173.129.53")},
+	}
+
+	// Simulate .131 dropping 2 TLS handshakes then recovering, while .53 succeeds cleanly.
+	tr.recordFailure("45.135.241.131", 5*time.Second, now)
+	tr.recordFailure("45.135.241.131", 5*time.Second, now)
+	tr.recordSuccess("45.135.241.131")
+	tr.recordSuccess("185.173.129.53")
+
+	preferredClean := 0
+	for i := 0; i < 8; i++ {
+		got := tr.orderIPs(ips, now.Add(time.Minute))
+		if got[0].String() == "185.173.129.53" {
+			preferredClean++
+		}
+	}
+	if preferredClean < 5 {
+		t.Fatalf("expected clean-handshake IP 185.173.129.53 to be preferred after .131 dial failures, got %d/8", preferredClean)
+	}
+}

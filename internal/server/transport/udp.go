@@ -165,8 +165,8 @@ loop:
 			// Resetting the deadline (removes any existing deadline)
 			conn.SetReadDeadline(time.Time{})
 
-			if msg != s.config.Token {
-				s.logger.Warnf("invalid security token received: %s", msg)
+			if !authorizedToken(msg, s.config.Token) {
+				s.logger.Warnf("invalid security token received from %s", conn.RemoteAddr())
 				conn.Close()
 				continue
 			}
@@ -326,7 +326,7 @@ func (s *UdpTransport) acceptTunnelConn(listener *net.UDPConn) {
 
 			s.activeMu.Unlock()
 
-			if string(buf[:n]) != s.config.Token { // For new connections, validate the token
+			if !authorizedToken(string(buf[:n]), s.config.Token) { // For new connections, validate the token
 				s.logger.Errorf("invalid token received from %s", addr.String())
 				continue
 			}

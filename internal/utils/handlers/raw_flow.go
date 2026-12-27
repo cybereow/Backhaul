@@ -191,6 +191,7 @@ func (f *RawFlow) account(n int64) {
 func (f *RawFlow) Run() {
 	defer close(f.done)
 	t := f.curTun()
+	var initSent int64
 	if f.cfg.ProxyProtocol {
 		header, err := ProxyProtocolHeader(f.app.RemoteAddr(), t.Conn.RemoteAddr())
 		if err != nil {
@@ -203,6 +204,7 @@ func (f *RawFlow) Run() {
 			f.teardown()
 			return
 		}
+		initSent = int64(len(header))
 	}
 	go func() {
 		select {
@@ -213,26 +215,27 @@ func (f *RawFlow) Run() {
 	}()
 	f.wg.Add(2)
 	go f.inPump(t)
-	go f.outPump()
+	go f.outPump(initSent)
 	f.wg.Wait()
 	f.teardown()
 }
 
 // outPump copies the app's bytes to the tunnel.
-func (f *RawFlow) outPump() {
+func (f *RawFlow) outPump(initSent int64) {
 	defer f.wg.Done()
 	defer close(f.out.finished)
 	t := f.curTun()
+	seg := initSent // bytes written on the current tunnel
 	if len(f.toTun) > 0 {
 		if _, err := t.Conn.Write(f.toTun); err != nil {
 			f.teardown()
 			return
 		}
+		seg += int64(len(f.toTun))
 		f.account(int64(len(f.toTun)))
 	}
-	var seg int64 // bytes written on the current tunnel
 	for {
-		n, err := io.Copy(t.Conn, f.app)
+		n, err := copyRawPausable(t.Conn, f.app, &f.out.pauseReq)
 		seg += n
 		f.account(n)
 		switch {
@@ -277,7 +280,7 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 		t.Left = nil
 	}
 	for {
-		n, err := io.Copy(f.app, t.Conn)
+		n, err := copyRawPausable(f.app, t.Conn, &f.in.pauseReq)
 		seg += n
 		f.account(n)
 		switch {
@@ -298,7 +301,7 @@ func (f *RawFlow) inPump(t *RawTunnel) {
 			}
 			for {
 				if cmd.drain > 0 { // what the peer sent on this tunnel that has not arrived yet
-					m, err := io.CopyN(f.app, t.Conn, cmd.drain)
+					m, err := copyRawN(f.app, t.Conn, cmd.drain)
 					seg += m
 					f.account(m)
 					if err != nil {

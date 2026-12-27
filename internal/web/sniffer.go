@@ -154,8 +154,12 @@ func (m *Usage) Monitor() {
 		mux.HandleFunc("/data", m.handleData) // New route for JSON data
 	}
 	m.server = &http.Server{
-		Addr:    m.listenAddr,
-		Handler: mux,
+		Addr:              m.listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {

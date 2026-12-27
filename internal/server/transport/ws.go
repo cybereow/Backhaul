@@ -65,6 +65,7 @@ type WsTransport struct {
 	rawCaps           atomic.Uint32
 	// rawFlows / framedFlows count the flows started in each form.
 	rawFlows, framedFlows atomic.Int64
+	framedFallbackWarned  atomic.Bool
 	// flows holds the raw flows that can be moved, by id. moves counts completed
 	// moves, for diagnostics and tests.
 	flows      sync.Map
@@ -72,11 +73,16 @@ type WsTransport struct {
 	retireMu   sync.Mutex
 	lastRetire time.Time
 
-	memLimit    int64
-	memLimitSet atomic.Bool
-	memMu       sync.Mutex
-	lastMemAt   time.Time
-	lastMemUsed int64
+	memLimit        int64
+	memLimitSet     atomic.Bool
+	memMu           sync.Mutex
+	lastMemAt       time.Time
+	lastMemUsed     int64
+	lastRcvClamp    int
+	lastSendLowat   int
+	memWatchStarted atomic.Bool
+	lowRTTLogged    atomic.Bool
+	flowSockets     sync.Map
 }
 
 type WsConfig struct {
@@ -105,6 +111,7 @@ type WsConfig struct {
 	Raw           bool          // use raw flows (see handlers.RawFlowPrefix) while the path is verified to carry them; framed otherwise
 	RawReplay     string        // "auto" (default), "always", or "off"
 	RawProbeTTL   time.Duration // how long a successful probe is trusted (0 = default)
+	Speedtest     bool          // expose token-gated <path>/speedtest endpoint for raw ws/wss
 	SO_RCVBUF     int
 	SO_SNDBUF     int
 }
@@ -227,6 +234,8 @@ func (s *WsTransport) Restart() {
 	s.config.TunnelStatus = ""
 	atomic.StoreInt32(&s.activeFlows, 0)
 	s.bulkFlows.Store(0)
+	s.memWatchStarted.Store(false)
+	s.framedFallbackWarned.Store(false)
 
 	s.Start()
 }
@@ -427,10 +436,9 @@ func (s *WsTransport) channelHandler(g *wsGeneration, conn *network.WebSocketCon
 
 // socketMemoryBudget computes dynamic per-socket TCP receive window clamp and
 // send-queue low-water mark directly from live cgroup memory headroom and active
-// socket count. When memory usage is within 3/4 of the container limit
-// (matching proclimits.memoryShare / GOMEMLIMIT), sendLowat stays 0 so lingering
-// idle flows never starve splice(2); under actual memory pressure both
-// directions tighten proportionally.
+// socket count. At low pressure (<= 75%), sendLowat stays 0 so io.CopyN/splice
+// never stalls; under actual memory pressure (> 75%) both directions tighten
+// proportionally across all active sockets.
 func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sendLowat int) {
 	if memLimit <= 0 {
 		return 0, 0
@@ -441,11 +449,17 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 	}
 	sockets := max(2, liveSockets)
 	const tcpMinWindow = 64 << 10 // Linux TCP minimum viable window floor
-	clampVal := func(v int64) int {
-		if v < tcpMinWindow {
-			v = tcpMinWindow
+	clampBounds := func(v, minVal, maxCap int64) int {
+		if minVal < tcpMinWindow {
+			minVal = tcpMinWindow
 		}
-		if maxCap := memLimit / 2; v > maxCap {
+		if maxCap < minVal {
+			maxCap = minVal
+		}
+		if v < minVal {
+			v = minVal
+		}
+		if v > maxCap {
 			v = maxCap
 		}
 		if v > math.MaxInt32 {
@@ -454,13 +468,34 @@ func socketMemoryBudget(memLimit, memUsed int64, liveSockets int) (rcvClamp, sen
 		return int(v)
 	}
 	if memUsed <= memLimit*3/4 {
-		return clampVal(avail / int64(sockets)), 0
+		perSocket := avail / int64(sockets)
+		rcvClamp = clampBounds(perSocket/2, tcpMinWindow, memLimit/32)
+		return rcvClamp, 0
 	}
-	perDir := clampVal(avail / int64(sockets) / 2)
+	perDir := clampBounds(avail/int64(sockets)/2, tcpMinWindow, memLimit/32)
 	return perDir, perDir
 }
 
-func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
+type flowSocketEntry struct {
+	mu     sync.Mutex
+	tunnel net.Conn
+	user   net.Conn
+}
+
+func (e *flowSocketEntry) setTunnel(c net.Conn) {
+	e.mu.Lock()
+	e.tunnel = c
+	e.mu.Unlock()
+}
+
+func (e *flowSocketEntry) conns() (net.Conn, net.Conn) {
+	e.mu.Lock()
+	t, u := e.tunnel, e.user
+	e.mu.Unlock()
+	return t, u
+}
+
+func (s *WsTransport) ensureMemLimit() int64 {
 	if !s.memLimitSet.Load() {
 		s.memMu.Lock()
 		if !s.memLimitSet.Load() {
@@ -472,29 +507,150 @@ func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
 		}
 		s.memMu.Unlock()
 	}
-	if s.memLimit <= 0 {
-		return
+	return s.memLimit
+}
+
+func (s *WsTransport) computeSocketBudget(forceRefresh bool) (rcvClamp, sendLowat int, used int64) {
+	if s.ensureMemLimit() <= 0 {
+		return 0, 0, 0
 	}
 	s.memMu.Lock()
 	now := time.Now()
-	if s.lastMemAt.IsZero() || now.Sub(s.lastMemAt) >= 200*time.Millisecond {
+	if forceRefresh || s.lastMemAt.IsZero() || now.Sub(s.lastMemAt) >= 200*time.Millisecond {
 		s.lastMemUsed = proclimits.MemoryUsage()
 		s.lastMemAt = now
 	}
-	used := s.lastMemUsed
+	used = s.lastMemUsed
 	s.memMu.Unlock()
 
 	var liveSockets int
 	if used <= s.memLimit*3/4 {
-		liveSockets = max(2, (int(s.bulkFlows.Load())+1)*2)
+		bulk := max(int(s.bulkFlows.Load()), int((handlers.ActiveNativeSpliceSlots()+1)/2))
+		liveSockets = max(2, (bulk+1)*2)
 	} else {
 		liveSockets = max(2, int(atomic.LoadInt32(&s.activeFlows))*2)
 	}
-	rcvClamp, sendLowat := socketMemoryBudget(s.memLimit, used, liveSockets)
-	for _, c := range conns {
-		if c != nil {
-			network.ClampContainerSocket(c, rcvClamp, sendLowat)
+	rcvClamp, sendLowat = socketMemoryBudget(s.memLimit, used, liveSockets)
+	return rcvClamp, sendLowat, used
+}
+
+func (s *WsTransport) clampContainerConn(c net.Conn, rcvClamp, sendLowat int, used int64) {
+	if c == nil {
+		return
+	}
+	if s.memLimit > 0 && used <= s.memLimit*3/4 {
+		localBuf := proclimits.SocketBufferCap() / 4
+		if localBuf < 64<<10 {
+			localBuf = 64 << 10
 		}
+		if rtt, applied := network.ClampLowRTTContainerSocket(c, localBuf, 10*time.Millisecond); applied {
+			if s.lowRTTLogged.CompareAndSwap(false, true) {
+				s.logger.Infof("container low-RTT local proxy path detected (rtt=%v): bounding per-socket SO_RCVBUF/SO_SNDBUF to %d KB", rtt, localBuf>>10)
+			}
+			return
+		}
+	}
+	network.ClampContainerSocket(c, rcvClamp, sendLowat)
+}
+
+func (s *WsTransport) reclampAllFlowSockets(rcvClamp, sendLowat int, used int64) {
+	if rcvClamp <= 0 && sendLowat <= 0 {
+		return
+	}
+	s.flowSockets.Range(func(k, _ any) bool {
+		entry, ok := k.(*flowSocketEntry)
+		if !ok || entry == nil {
+			return true
+		}
+		t, u := entry.conns()
+		s.clampContainerConn(t, rcvClamp, sendLowat, used)
+		s.clampContainerConn(u, rcvClamp, sendLowat, used)
+		return true
+	})
+}
+
+func (s *WsTransport) runContainerMemMonitor(g *wsGeneration) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if atomic.LoadInt32(&s.activeFlows) == 0 {
+			continue
+		}
+		rcvClamp, sendLowat, used := s.computeSocketBudget(true)
+		if rcvClamp <= 0 && sendLowat <= 0 {
+			continue
+		}
+		if used <= s.memLimit*3/4 {
+			s.memMu.Lock()
+			s.lastRcvClamp = 0
+			s.lastSendLowat = 0
+			s.memMu.Unlock()
+			continue
+		}
+		s.memMu.Lock()
+		prevRcv, prevSend := s.lastRcvClamp, s.lastSendLowat
+		update := prevRcv == 0 || rcvClamp < prevRcv || sendLowat < prevSend
+		if update {
+			s.lastRcvClamp = rcvClamp
+			s.lastSendLowat = sendLowat
+		}
+		s.memMu.Unlock()
+		if update {
+			s.logger.Warnf("container memory pressure (%d/%d MB): clamping %d active flows (rcv=%d KB, lowat=%d KB)", used>>20, s.memLimit>>20, atomic.LoadInt32(&s.activeFlows), rcvClamp>>10, sendLowat>>10)
+			s.reclampAllFlowSockets(rcvClamp, sendLowat, used)
+		}
+	}
+}
+
+func (s *WsTransport) registerFlowSockets(g *wsGeneration, tunnel, user net.Conn) *flowSocketEntry {
+	entry := &flowSocketEntry{tunnel: tunnel, user: user}
+	s.flowSockets.Store(entry, struct{}{})
+
+	if s.ensureMemLimit() <= 0 {
+		return entry
+	}
+	if g != nil && s.memWatchStarted.CompareAndSwap(false, true) {
+		g.start(func() { s.runContainerMemMonitor(g) })
+	}
+
+	rcvClamp, sendLowat, used := s.computeSocketBudget(false)
+	s.clampContainerConn(tunnel, rcvClamp, sendLowat, used)
+	s.clampContainerConn(user, rcvClamp, sendLowat, used)
+
+	if used > s.memLimit*3/4 {
+		s.memMu.Lock()
+		prevRcv, prevSend := s.lastRcvClamp, s.lastSendLowat
+		tightened := prevRcv == 0 || rcvClamp < prevRcv || sendLowat < prevSend
+		if tightened {
+			s.lastRcvClamp = rcvClamp
+			s.lastSendLowat = sendLowat
+		}
+		s.memMu.Unlock()
+		if tightened {
+			s.reclampAllFlowSockets(rcvClamp, sendLowat, used)
+		}
+	}
+	return entry
+}
+
+func (s *WsTransport) unregisterFlowSockets(entry *flowSocketEntry) {
+	if entry != nil {
+		s.flowSockets.Delete(entry)
+	}
+}
+
+func (s *WsTransport) clampActiveFlowSockets(conns ...net.Conn) {
+	rcvClamp, sendLowat, used := s.computeSocketBudget(false)
+	if rcvClamp <= 0 && sendLowat <= 0 {
+		return
+	}
+	for _, c := range conns {
+		s.clampContainerConn(c, rcvClamp, sendLowat, used)
 	}
 }
 
@@ -548,7 +704,7 @@ func (s *WsTransport) tunnelListener() {
 		// how long an unauthenticated client may take to send its request
 		// headers (auth runs only after they're read), so a slow-header client
 		// can't pin a goroutine and a completed TLS session indefinitely.
-		IdleTimeout:       -1,
+		IdleTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.logger.Tracef("received http request from %s", r.RemoteAddr)
@@ -559,16 +715,24 @@ func (s *WsTransport) tunnelListener() {
 			// if a decoy fallback is configured it is reverse-proxied there so
 			// the origin looks like an ordinary website, otherwise it is
 			// rejected as before.
+			basePath := network.NormalizeBasePath(s.config.Path)
+			speedtestPath := basePath + "/speedtest"
 			probePrefix := rawProbePath(basePath)
 			isProbePath := s.config.Raw && strings.HasPrefix(r.URL.Path, probePrefix)
+			isAuthed := authorizedToken(r.Header.Get("Authorization"), expectedAuth)
+			if isAuthed && s.config.Speedtest && r.URL.Path == speedtestPath {
+				s.handleSpeedtestRequest(w, r)
+				return
+			}
 			isTunnelPath := r.URL.Path == channelPath || strings.HasPrefix(r.URL.Path, tunnelPathPrefix) || isProbePath
-			if !authorizedToken(r.Header.Get("Authorization"), expectedAuth) || !isTunnelPath {
+			if !isAuthed || !isTunnelPath {
 				if fallback != nil {
 					s.logger.Debugf("serving fallback for %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
 					fallback.ServeHTTP(w, r)
 					return
 				}
 				s.logger.Warnf("unauthorized request from %s, closing connection", r.RemoteAddr)
+				w.Header().Set("Connection", "close")
 				http.Error(w, "unauthorized", http.StatusUnauthorized) // Send 401 Unauthorized response
 				return
 			}
@@ -710,7 +874,9 @@ func (s *WsTransport) tunnelListener() {
 
 	// Gracefully shutdown the server
 	s.logger.Infof("shutting down the webSocket server on %s", addr)
-	if err := server.Shutdown(context.Background()); err != nil {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
 		s.logger.Errorf("Failed to gracefully shutdown the server: %v", err)
 	}
 
@@ -943,6 +1109,7 @@ func (s *WsTransport) handleLoop() {
 						}
 						localConn.conn.Close()
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						return
 					}
 					select {
@@ -950,7 +1117,7 @@ func (s *WsTransport) handleLoop() {
 						age := time.Duration(time.Now().UnixMilli()-localConn.timeCreated) * time.Millisecond
 						s.logger.Debugf("timeouted local connection: %d ms", age.Milliseconds())
 						localConn.conn.Close()
-						tunnelConnection.conn.Close()
+						s.requeueOrClose(g, tunnelConnection)
 						break loop
 					default:
 					}
@@ -994,6 +1161,7 @@ func (s *WsTransport) handleLoop() {
 						}
 						tunnelConnection.conn.NetConn().SetDeadline(time.Time{}) //nolint:errcheck
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						localConn.conn.Close()
 						if !setupTimer.Stop() {
 							select {
@@ -1012,6 +1180,7 @@ func (s *WsTransport) handleLoop() {
 					if ctx.Err() != nil {
 						tunnelConnection.conn.NetConn().SetDeadline(time.Time{}) //nolint:errcheck
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						if !setupTimer.Stop() {
 							select {
 							case <-setupTimer.C:
@@ -1027,6 +1196,7 @@ func (s *WsTransport) handleLoop() {
 						s.logger.Debugf("timeouted local connection: %d ms", age.Milliseconds())
 						tunnelConnection.conn.NetConn().SetDeadline(time.Time{}) //nolint:errcheck
 						tunnelConnection.conn.Close()
+						g.release(tunnelConnection.conn)
 						localConn.conn.Close()
 						break loop
 					default:
@@ -1042,7 +1212,7 @@ func (s *WsTransport) handleLoop() {
 					var raw3Grant *handlers.ReplayGrant
 					flowID := ""
 					useRaw3 := useRaw && wantResume && s.config.RawReplay != "off" && s.config.ResumeWindow >= 0 && caps&handlers.CapRawReplay != 0
-					allowOffload := useRaw3 && s.config.RawReplay != "always" && caps&handlers.CapRawSpliceOffload != 0
+					allowOffload := useRaw3 && s.config.Mode == config.WS && s.config.RawReplay != "always" && caps&handlers.CapRawSpliceOffload != 0
 					if useRaw3 {
 						raw3ID = newFlowID()
 						raw3Grant = handlers.DefaultReplayBudget.Open(false)
@@ -1091,8 +1261,12 @@ func (s *WsTransport) handleLoop() {
 					s.logger.Tracef("flow to %s: raw=%t (path verified %t, connection can %t)", localConn.remoteAddr, useRaw, rawModeOn, tunnelConnection.rawOK)
 					if useRaw {
 						s.rawFlows.Add(1)
+						s.framedFallbackWarned.Store(false)
 					} else {
 						s.framedFlows.Add(1)
+						if s.config.Raw && s.rawOKAt.Load() > 0 && s.framedFallbackWarned.CompareAndSwap(false, true) {
+							s.logger.Warnf("raw flow fell back to framed websocket (path_verified=%t tunnel_raw=%t)", rawModeOn, tunnelConnection.rawOK)
+						}
 					}
 					// SUCCESS: clear the setup deadline before handing the
 					// tunnel connection to WSConnectionHandler so data-path
@@ -1103,11 +1277,12 @@ func (s *WsTransport) handleLoop() {
 					tunnelConn, userConn, bornAt := tunnelConnection.conn, localConn.conn, tunnelConnection.born
 					remoteTarget := localConn.remoteAddr
 					atomic.AddInt32(&s.activeFlows, 1)
-					s.clampActiveFlowSockets(tunnelConn.NetConn(), userConn)
+					flowEntry := s.registerFlowSockets(g, tunnelConn.NetConn(), userConn)
 					if !g.start(func() {
 						defer atomic.AddInt32(&s.activeFlows, -1)
+						defer s.unregisterFlowSockets(flowEntry)
 						if raw3ID != 0 {
-							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant, allowOffload)
+							s.runRawResumableFlow(g, ctx, tunnelConn, userConn, bornAt, raw3ID, remoteTarget, raw3Grant, allowOffload, flowEntry)
 							return
 						}
 						defer g.release(tunnelConn)
@@ -1127,7 +1302,7 @@ func (s *WsTransport) handleLoop() {
 								s.logger.Tracef("raw flow %s can be moved (connection born %s ago)", flowID, time.Since(bornAt).Round(time.Millisecond))
 								s.flows.Store(flowID, flow)
 								defer s.flows.Delete(flowID)
-								g.start(func() { s.resumeLoop(ctx, g, flow) })
+								g.start(func() { s.resumeLoop(ctx, g, flow, flowEntry) })
 							}
 							flow.Run()
 							return
@@ -1137,6 +1312,7 @@ func (s *WsTransport) handleLoop() {
 						// Stopped: nobody will serve this flow.
 						raw3Grant.Release()
 						atomic.AddInt32(&s.activeFlows, -1)
+						s.unregisterFlowSockets(flowEntry)
 						tunnelConn.Close()
 						g.release(tunnelConn)
 						userConn.Close()
@@ -1153,7 +1329,7 @@ func (s *WsTransport) handleLoop() {
 // MaxConnAge and returning the youngest remaining candidate (preferring rawOK
 // when raw mode is active). Non-selected candidates are requeued.
 func (s *WsTransport) pickFreshestTunnel(g *wsGeneration, first TunnelChannel) (TunnelChannel, bool) {
-	retireCutoff := s.config.MaxConnAge * 4 / 5
+	retireCutoff := time.Duration(float64(s.config.MaxConnAge) * rotateFraction)
 	preferRaw := s.config.Raw
 
 	var best TunnelChannel
@@ -1303,6 +1479,47 @@ func (s *WsTransport) pruneRetiredTunnels(g *wsGeneration, tunnelCh chan TunnelC
 	return pruned
 }
 
+// evictNonRawIdleTunnels closes idle pre-probe connections (rawOK=false) queued
+// in tunnelChannel once raw flows are verified on the path. Closing each idle
+// socket triggers EOF on the client's tunnelDialer, waking its pool maintainer
+// (c.owe) to dial a fresh replacement without over-requesting via reqNewConnChan.
+func (s *WsTransport) evictNonRawIdleTunnels(g *wsGeneration) int {
+	tunnelCh := s.tunnelChannel
+	n := len(tunnelCh)
+	evicted := 0
+	for i := 0; i < n; i++ {
+		select {
+		case tc := <-tunnelCh:
+			if tc.isRetired() {
+				if g != nil {
+					g.release(tc.conn)
+				}
+				continue
+			}
+			if !tc.rawOK {
+				if s.closeIdleTunnel(&tc) {
+					if g != nil {
+						g.release(tc.conn)
+					}
+					evicted++
+				}
+				continue
+			}
+			select {
+			case tunnelCh <- tc:
+			default:
+				tc.conn.Close()
+				if g != nil {
+					g.release(tc.conn)
+				}
+			}
+		default:
+			return evicted
+		}
+	}
+	return evicted
+}
+
 func (s *WsTransport) keepAlive(g *wsGeneration, conn *TunnelChannel) {
 	ctx, tunnelCh, reqCh := s.ctx, s.tunnelChannel, s.reqNewConnChan
 	// Jittered like the control channel heartbeat: a pool of idle connections
@@ -1319,9 +1536,10 @@ func (s *WsTransport) keepAlive(g *wsGeneration, conn *TunnelChannel) {
 	// times out. A nil channel (rotation disabled) blocks forever in the select.
 	var rotate <-chan time.Time
 	if s.config.MaxConnAge > 0 {
-		// Spread idle retirement uniformly across [0.55, 0.90] * MaxConnAge so
-		// connections opened together do not all retire in lockstep.
-		frac := 0.55 + rand.Float64()*0.35
+		// Spread idle retirement uniformly before pickFreshestTunnel's
+		// rotateFraction cutoff so keepAlive replaces aging connections
+		// make-before-break instead of letting bursts discard them.
+		frac := rotateFraction*0.75 + rand.Float64()*(rotateFraction*0.25)
 		rotateTimer := time.NewTimer(time.Duration(float64(s.config.MaxConnAge) * frac))
 		defer rotateTimer.Stop()
 		rotate = rotateTimer.C

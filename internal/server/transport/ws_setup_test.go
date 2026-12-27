@@ -431,12 +431,12 @@ func TestSocketMemoryBudget(t *testing.T) {
 		t.Fatalf("unlimited memLimit returned (%d, %d), want (0, 0)", r, s)
 	}
 	const podLimit = 200 << 20
-	// Low memory usage (<= 50% of limit), even with many idle flows: sendLowat stays 0
-	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 100)
-	if sLow != 0 || rLow <= 1<<20 {
-		t.Fatalf("low-pressure budget = (%d, %d), want r > 1 MiB and s == 0", rLow, sLow)
+	// Low memory usage (2 sockets): rcvClamp > 2 MiB and <= podLimit/32, sendLowat == 0
+	rLow, sLow := socketMemoryBudget(podLimit, 50<<20, 2)
+	if rLow <= 2<<20 || rLow > podLimit/32 || sLow != 0 {
+		t.Fatalf("low-pressure 2-socket budget = (%d, %d), want 2MiB < r <= %d and s == 0", rLow, sLow, podLimit/32)
 	}
-	// High memory usage (> 50% of limit) + many sockets: both directions tighten (< 512 KB)
+	// High memory usage (> 75% of limit) + many sockets: both directions tighten (< 512 KB)
 	rHigh, sHigh := socketMemoryBudget(podLimit, 170<<20, 100)
 	if rHigh >= 512<<10 || sHigh >= 512<<10 || rHigh < 64<<10 || sHigh != rHigh {
 		t.Fatalf("high-pressure budget out of range: r=%d s=%d", rHigh, sHigh)
@@ -445,6 +445,23 @@ func TestSocketMemoryBudget(t *testing.T) {
 	rMin, sMin := socketMemoryBudget(podLimit, podLimit+10<<20, 50)
 	if rMin != 64<<10 || sMin != 64<<10 {
 		t.Fatalf("exhausted memory budget = (%d, %d), want (65536, 65536)", rMin, sMin)
+	}
+}
+
+func TestSocketMemoryBudget16ConcurrentFlowsWithinLimit(t *testing.T) {
+	const podLimit = 190 << 20
+	const sockets = 16 * 2
+	// Low pressure (20 MiB / 190 MiB): preserves Gigabit BDP (r > 2 MiB, s == 0) while keeping total < 170 MiB headroom
+	rLow, sLow := socketMemoryBudget(podLimit, 20<<20, sockets)
+	totalLow := int64(sockets) * int64(rLow)
+	if rLow <= 2<<20 || sLow != 0 || totalLow >= podLimit-20<<20 {
+		t.Fatalf("low-pressure 16-flow budget = (%d, %d), total=%d", rLow, sLow, totalLow)
+	}
+	// High pressure (160 MiB / 190 MiB): total clamp stays within remaining 30 MiB headroom
+	rHigh, sHigh := socketMemoryBudget(podLimit, 160<<20, sockets)
+	totalHigh := int64(sockets) * (int64(rHigh) + int64(sHigh))
+	if totalHigh > podLimit-160<<20 {
+		t.Fatalf("high-pressure 16-flow budget = (%d, %d), total=%d > avail=%d", rHigh, sHigh, totalHigh, podLimit-160<<20)
 	}
 }
 

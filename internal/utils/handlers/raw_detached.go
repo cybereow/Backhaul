@@ -80,7 +80,19 @@ func (c *DetachedRawConn) WriteRecord(hdr, payload []byte) (int, error) {
 		}
 		return int(n64), err
 	}
-	buf := make([]byte, len(hdr)+len(payload))
+	total := len(hdr) + len(payload)
+	if total <= hcHeaderLen+hcMaxData {
+		bp := hcBufPool.Get().(*[]byte)
+		buf := *bp
+		copy(buf, hdr)
+		copy(buf[len(hdr):], payload)
+		n, err := c.Write(buf[:total])
+		if err == nil {
+			hcBufPool.Put(bp)
+		}
+		return n, err
+	}
+	buf := make([]byte, total)
 	copy(buf, hdr)
 	copy(buf[len(hdr):], payload)
 	return c.Write(buf)

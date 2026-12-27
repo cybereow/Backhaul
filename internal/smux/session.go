@@ -222,6 +222,7 @@ func (s *Session) OpenStreamWithin(d time.Duration) (*Stream, error) {
 	stream := newStream(sid, s.config.MaxFrameSize, s)
 
 	if _, err := s.writeFrameInternal(newFrame(byte(s.config.Version), cmdSYN, sid), time.After(d), CLSCTRL); err != nil {
+		s.grantClose(stream)
 		if err == ErrTimeout {
 			// The SYN may already be queued, and is then still written should the
 			// connection get through again - opening, on the peer, a stream nobody
@@ -237,10 +238,13 @@ func (s *Session) OpenStreamWithin(d time.Duration) (*Stream, error) {
 	defer s.streamLock.Unlock()
 	select {
 	case <-s.chSocketReadError:
+		s.grantClose(stream)
 		return nil, s.socketReadError.Load().(error)
 	case <-s.chSocketWriteError:
+		s.grantClose(stream)
 		return nil, s.socketWriteError.Load().(error)
 	case <-s.die:
+		s.grantClose(stream)
 		return nil, io.ErrClosedPipe
 	default:
 		s.streams[sid] = stream

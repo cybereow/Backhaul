@@ -111,7 +111,13 @@ func newBindForwardProxy(port int, enqueue func(conn net.Conn, remoteAddr string
 		// before the first byte reached the tunnel.
 		var pre bytes.Buffer
 		fmt.Fprintf(&pre, "%s %s %s\r\nHost: %s\r\n", r.Method, r.RequestURI, r.Proto, r.Host)
-		_ = r.Header.Write(&pre)
+		expectContinue := strings.EqualFold(r.Header.Get("Expect"), "100-continue")
+		hdr := r.Header
+		if expectContinue {
+			hdr = r.Header.Clone()
+			hdr.Del("Expect")
+		}
+		_ = hdr.Write(&pre)
 		for _, te := range r.TransferEncoding {
 			fmt.Fprintf(&pre, "Transfer-Encoding: %s\r\n", te)
 		}
@@ -120,16 +126,17 @@ func newBindForwardProxy(port int, enqueue func(conn net.Conn, remoteAddr string
 			rest, _ := brw.Reader.Peek(n)
 			pre.Write(rest)
 		}
-		// The server would have answered "Expect: 100-continue" once the body was
-		// read; nobody reads it here, so say it now or the client waits a second.
-		if strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
-			_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n")
-		}
 		// The user's own socket goes into the tunnel, like one accepted on a
 		// mapped port; only the replayed prefix is served ahead of it.
 		if !enqueue(&prefixConn{Conn: conn, pre: &pre}, remoteAddr) {
 			_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			conn.Close()
+			return
+		}
+		// Answer "Expect: 100-continue" only after enqueue succeeded so a
+		// rejected connection receives 502 instead of 100 followed by 502.
+		if expectContinue {
+			_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n")
 		}
 	})
 }

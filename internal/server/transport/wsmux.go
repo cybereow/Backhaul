@@ -759,20 +759,17 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 		// how long an unauthenticated client may take to send its request
 		// headers (auth runs only after they're read), so a slow-header client
 		// can't pin a goroutine and a completed TLS session indefinitely.
-		IdleTimeout:       -1,
+		IdleTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.logger.Tracef("received http request from %s", r.RemoteAddr)
 
+			isAuthed := authorizedToken(r.Header.Get("Authorization"), expectedAuth)
+
 			// Token-gated speedtest endpoint: not a tunnel upgrade, so it is
-			// handled before the upgrade path. Enabled only when configured; when
-			// off it falls through to the normal not-a-tunnel-path handling
-			// (fallback/401) so the endpoint is invisible.
-			if s.config.Speedtest && r.URL.Path == speedtestPath {
-				if !authorizedToken(r.Header.Get("Authorization"), expectedAuth) {
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
+			// handled before the upgrade path. Enabled only when configured and
+			// authenticated; otherwise it falls through to fallback/401.
+			if isAuthed && s.config.Speedtest && r.URL.Path == speedtestPath {
 				s.handleSpeedtestRequest(w, r)
 				return
 			}
@@ -780,11 +777,7 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 			// Token-gated diagnostics: recent disruption events (control-channel
 			// losses, restarts) so an operator can see why the tunnel dropped
 			// after the fact, without catching it live in the logs.
-			if r.URL.Path == diagPath {
-				if !authorizedToken(r.Header.Get("Authorization"), expectedAuth) {
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
+			if isAuthed && r.URL.Path == diagPath {
 				events := s.snapshotEvents()
 				writeJSON(w, http.StatusOK, map[string]interface{}{
 					"now":    time.Now(),
@@ -799,11 +792,7 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 			// Token-gated live pool view: per-CDN active-stream counts, so you can
 			// see during a transfer whether flows are actually spreading across the
 			// CDNs or piling onto one. Run it *during* a speed test.
-			if r.URL.Path == poolPath {
-				if !authorizedToken(r.Header.Get("Authorization"), expectedAuth) {
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
+			if isAuthed && r.URL.Path == poolPath {
 				writeJSON(w, http.StatusOK, s.poolSnapshot(views))
 				return
 			}
@@ -815,13 +804,14 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 			// the origin looks like an ordinary website, otherwise it is
 			// rejected as before.
 			isTunnelPath := r.URL.Path == channelPath || strings.HasPrefix(r.URL.Path, tunnelPathPrefix)
-			if !authorizedToken(r.Header.Get("Authorization"), expectedAuth) || !isTunnelPath {
+			if !isAuthed || !isTunnelPath {
 				if fallback != nil {
 					s.logger.Debugf("serving fallback for %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
 					fallback.ServeHTTP(w, r)
 					return
 				}
 				s.logger.Warnf("unauthorized request from %s, closing connection", r.RemoteAddr)
+				w.Header().Set("Connection", "close")
 				http.Error(w, "unauthorized", http.StatusUnauthorized) // Send 401 Unauthorized response
 				return
 			}
@@ -994,6 +984,26 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 		}),
 	}
 
+	resolveListenerBufs := func() (rcvBuf, sndBuf int, sndForce bool) {
+		sndBuf, sndForce = s.tunnelLegSendBuf()
+		rcvBuf = s.config.SO_RCVBUF
+		var bufCap int
+		if s.config.AutoLimit {
+			bufCap = proclimits.SocketBufferCap()
+		}
+		if bufCap > 0 {
+			// Held to a share of the container's memory (see network.ListenCapped).
+			if rcvBuf == 0 || rcvBuf > bufCap {
+				rcvBuf = bufCap
+			}
+			if sndBuf == 0 || sndBuf > bufCap {
+				sndBuf, sndForce = bufCap, false
+			}
+			s.logger.Infof("tunnel sockets are held to %d KB of kernel buffer each way to fit the memory limit", bufCap>>10)
+		}
+		return rcvBuf, sndBuf, sndForce
+	}
+
 	if s.config.Mode == config.WSMUX {
 		g.start(func() {
 			s.logger.Infof("%s server starting, listening on %s", s.config.Mode, addr)
@@ -1004,15 +1014,9 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 				s.logger.Infof("waiting for %s control channel connection", s.config.Mode)
 			}
 			var serveErr error
-			var bufCap int
-			if s.config.AutoLimit {
-				bufCap = proclimits.SocketBufferCap()
-			}
-			if bufCap > 0 {
-				// A container with a memory limit: the buffers of every tunnel socket
-				// are held to a share of it (see network.ListenCapped).
-				s.logger.Infof("tunnel sockets are held to %d KB of kernel buffer each way to fit the memory limit", bufCap>>10)
-				ln, err := network.ListenCapped(addr, bufCap, bufCap)
+			rcvBuf, sndBuf, _ := resolveListenerBufs()
+			if rcvBuf > 0 || sndBuf > 0 {
+				ln, err := network.ListenCapped(addr, rcvBuf, sndBuf)
 				if err != nil {
 					s.logger.Fatalf("failed to listen on %s: %v", addr, err)
 				}
@@ -1038,22 +1042,7 @@ func (s *WsMuxTransport) tunnelListener(g *wsGeneration) {
 				s.logger.Infof("waiting for %s control channel connection", s.config.Mode)
 			}
 			certs, keys := network.ResolveCertPairs(s.config.TLSCertFile, s.config.TLSKeyFile, s.config.TLSCerts, s.config.TLSKeys)
-			sndBuf, sndForce := s.tunnelLegSendBuf()
-			rcvBuf := s.config.SO_RCVBUF
-			var bufCap int
-			if s.config.AutoLimit {
-				bufCap = proclimits.SocketBufferCap()
-			}
-			if bufCap > 0 {
-				// Held to a share of the container's memory (see network.ListenCapped).
-				if rcvBuf == 0 || rcvBuf > bufCap {
-					rcvBuf = bufCap
-				}
-				if sndBuf == 0 || sndBuf > bufCap {
-					sndBuf, sndForce = bufCap, false
-				}
-				s.logger.Infof("tunnel sockets are held to %d KB of kernel buffer each way to fit the memory limit", bufCap>>10)
-			}
+			rcvBuf, sndBuf, sndForce := resolveListenerBufs()
 			ln, err := network.NewTLSListener(s.config.TLSEngine, addr, certs, keys, rcvBuf, sndBuf, sndForce)
 			if err != nil {
 				s.logger.Fatalf("failed to create tls listener on %s: %v", addr, err)

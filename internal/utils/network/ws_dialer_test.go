@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -360,4 +361,77 @@ func TestWebSocketDialerIPv6Edge(t *testing.T) {
 		// HTTP Host header must reflect the logical hostname, not the edge IP.
 		assert.Equal(t, logicalAddr, capturedHost)
 	})
+}
+
+func TestDialUpgradeTimeoutError_PostTCPStall(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, aErr := ln.Accept()
+		if aErr == nil {
+			// Read the HTTP upgrade request but never reply, simulating an Edge->Origin stall.
+			buf := make([]byte, 2048)
+			_, _ = c.Read(buf)
+			accepted <- c
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, dialErr := WebSocketDialer(
+		ctx,
+		ln.Addr().String(),
+		"",
+		"/testpath",
+		150*time.Millisecond,
+		0,
+		true,
+		"test-token",
+		"test-agent",
+		config.WS,
+		1,
+		0, 0, 0, false,
+	)
+	require.Error(t, dialErr)
+	var upgradeErr *DialUpgradeTimeoutError
+	assert.ErrorAs(t, dialErr, &upgradeErr)
+	assert.Equal(t, "127.0.0.1", upgradeErr.RemoteIP)
+
+	select {
+	case c := <-accepted:
+		c.Close()
+	case <-time.After(time.Second):
+	}
+}
+
+func TestDialUpgradeTimeoutError_NotWrappedOnConnectRefused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, dialErr := WebSocketDialer(
+		ctx,
+		addr,
+		"",
+		"/testpath",
+		300*time.Millisecond,
+		0,
+		true,
+		"test-token",
+		"test-agent",
+		config.WS,
+		1,
+		0, 0, 0, false,
+	)
+	require.Error(t, dialErr)
+	var upgradeErr *DialUpgradeTimeoutError
+	assert.False(t, errors.As(dialErr, &upgradeErr), "connection refused before TCP connect must not wrap in DialUpgradeTimeoutError")
 }

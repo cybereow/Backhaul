@@ -68,6 +68,9 @@ func (s *WsTransport) runRawProbe(g *wsGeneration, conn *network.WebSocketConn) 
 	s.rawOKAt.Store(time.Now().UnixNano())
 	if !wasUsable {
 		s.logger.Info("raw flows verified on this path")
+		if evicted := s.evictNonRawIdleTunnels(g); evicted > 0 {
+			s.logger.Debugf("evicted %d pre-probe framed tunnel(s) to replace with raw tunnels", evicted)
+		}
 	}
 }
 

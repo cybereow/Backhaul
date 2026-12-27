@@ -54,6 +54,7 @@ type e2eOpts struct {
 	probeTTL        time.Duration // server RawProbeTTL
 	via             func(tunnelAddr string) string
 	skipRawVerified bool // do not wait for the server to trust raw flows
+	speedtest       bool
 }
 
 // startWsE2EFull also sets the client's pool size and idle ceiling
@@ -124,6 +125,7 @@ func startWsE2EOpts(t *testing.T, dest func(net.Conn), o e2eOpts) (string, *WsTr
 		Raw:         o.raw,
 		MaxConnAge:  o.maxAge,
 		RawProbeTTL: o.probeTTL,
+		Speedtest:   o.speedtest,
 	}, logger)
 	go server.Start()
 	time.Sleep(500 * time.Millisecond)

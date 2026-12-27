@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/musix/backhaul/internal/web"
 	"github.com/sirupsen/logrus"
@@ -26,6 +27,62 @@ var copyBufferPool = sync.Pool{
 		b := make([]byte, copyBufferSize)
 		return &b
 	},
+}
+
+func pooledCopy(dst, src net.Conn) (int64, error) {
+	bufPtr := copyBufferPool.Get().(*[]byte)
+	defer copyBufferPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
+func pooledCopyN(dst, src net.Conn, n int64) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+	bufPtr := copyBufferPool.Get().(*[]byte)
+	defer copyBufferPool.Put(bufPtr)
+	written, err := io.CopyBuffer(dst, io.LimitReader(src, n), *bufPtr)
+	if written < n && err == nil {
+		err = io.EOF
+	}
+	return written, err
+}
+
+// copyRaw transfers between two connections, using the native Go stdlib
+// io.CopyN splice gate for TCP-to-TCP pairs on Linux and a pooled 64 KiB
+// buffer otherwise (e.g. TLS).
+func copyRaw(dst, src net.Conn) (int64, error) {
+	return copyRawPausable(dst, src, nil)
+}
+
+// copyRawPausable is like copyRaw, but coordinates idle deadline clearing with
+// pauseReq so RawFlow.Swap read deadlines are never swallowed.
+func copyRawPausable(dst, src net.Conn, pauseReq *atomic.Bool) (int64, error) {
+	if dstTCP, ok := dst.(*net.TCPConn); ok {
+		if srcTCP, ok := src.(*net.TCPConn); ok {
+			return copyTCPNativeSplice(dstTCP, srcTCP, -1, pauseReq)
+		}
+	}
+	return pooledCopy(dst, src)
+}
+
+// copyRawN transfers n bytes between two connections, using the native Go stdlib
+// io.CopyN splice gate for TCP-to-TCP pairs on Linux and a pooled 64 KiB
+// buffer otherwise.
+func copyRawN(dst, src net.Conn, n int64) (int64, error) {
+	if n <= 0 {
+		return 0, nil
+	}
+	if dstTCP, ok := dst.(*net.TCPConn); ok {
+		if srcTCP, ok := src.(*net.TCPConn); ok {
+			written, err := copyTCPNativeSplice(dstTCP, srcTCP, n, nil)
+			if written < n && err == nil {
+				err = io.EOF
+			}
+			return written, err
+		}
+	}
+	return pooledCopyN(dst, src, n)
 }
 
 func TCPConnectionHandler(ctx context.Context, proxyProtocol bool, from net.Conn, to net.Conn, logger *logrus.Logger, usage *web.Usage, remotePort int, sniffer bool) {
@@ -169,6 +226,11 @@ func pickCopyMode(from net.Conn, to net.Conn) copyMode {
 func copyStream(to net.Conn, from net.Conn) (int64, error) {
 	switch pickCopyMode(from, to) {
 	case copySplice:
+		if _, toTCP := to.(*net.TCPConn); toTCP {
+			if _, fromTCP := from.(*net.TCPConn); fromTCP {
+				return copyRaw(to, from)
+			}
+		}
 		return io.Copy(to, from)
 	case copyWriteTo:
 		return from.(io.WriterTo).WriteTo(to)

@@ -61,6 +61,35 @@ func ClampContainerSocket(conn net.Conn, rcvWindow, notSentLowat int) {
 	})
 }
 
+// ClampLowRTTContainerSocket bounds SO_RCVBUF and SO_SNDBUF via plain
+// setsockopt (works without CAP_NET_ADMIN, capped by kernel rmem_max/wmem_max)
+// ONLY when kernel TCP_INFO confirms a local/LAN hop (0 < RTT <= maxRTT).
+// On a <1-10ms proxy/Ingress hop, a 256-512 KiB kernel socket buffer still
+// sustains multi-Gbps per stream with sendLowat=0 while reducing kernel sock
+// memory ~7-10x vs Linux's 4-6 MiB autotuning ceiling.
+func ClampLowRTTContainerSocket(conn net.Conn, bufBytes int, maxRTT time.Duration) (rtt time.Duration, applied bool) {
+	if bufBytes <= 0 || maxRTT <= 0 {
+		return 0, false
+	}
+	tcp, ok := unwrapTuneTCPConn(conn)
+	if !ok {
+		return 0, false
+	}
+	p, ok := TCPPathInfo(tcp)
+	if !ok || p.RTT <= 0 || p.RTT > maxRTT {
+		return p.RTT, false
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return p.RTT, false
+	}
+	_ = raw.Control(func(fd uintptr) {
+		_ = setRecvBufPlain(int(fd), bufBytes)
+		_ = setSendBufPlain(int(fd), bufBytes)
+	})
+	return p.RTT, true
+}
+
 func tuneConn(conn net.Conn, rcvBuf, sndBuf int, nodelay bool, keepAlive time.Duration, forceOnly bool) {
 	tcp, ok := unwrapTuneTCPConn(conn)
 	if !ok {

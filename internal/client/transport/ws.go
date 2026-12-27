@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +65,7 @@ type WsTransport struct {
 	// rawFirst is closed when the first round of raw probes has an answer.
 	rawFirst     chan struct{}
 	rawFirstOnce sync.Once
+	rawProbeWake chan struct{}
 	// rawFlows holds the raw flows that can be moved, by id, so that a connection
 	// the server hands over for a move finds its flow.
 	rawFlows    sync.Map
@@ -142,6 +144,7 @@ func NewWSClient(parentCtx context.Context, config *WsConfig, logger *logrus.Log
 	client.endpoints = buildEndpoints(config.RemoteAddrs, config.EdgeIPs, config.RemoteAddr, config.EdgeIP)
 	client.rawOKAt = make([]atomic.Int64, len(client.endpoints))
 	client.rawFirst = make(chan struct{})
+	client.rawProbeWake = make(chan struct{}, 1)
 	client.gov = newDialGovernor(!allEndpointsLoopback(client.endpoints), config.ConnPoolSize, len(client.endpoints), config.MaxDialRate)
 
 	return client
@@ -235,6 +238,7 @@ func (c *WsTransport) Restart() {
 	}
 	c.rawFirst = make(chan struct{})
 	c.rawFirstOnce = sync.Once{}
+	c.rawProbeWake = make(chan struct{}, 1)
 	c.gov.configure(!allEndpointsLoopback(c.endpoints), c.config.ConnPoolSize, len(c.endpoints), c.config.MaxDialRate)
 	c.controlFlow = make(chan struct{}, 100)
 	c.rawSwapMu.Lock()
@@ -278,7 +282,7 @@ func (c *WsTransport) channelDialer() {
 			if err != nil {
 				var wait time.Duration
 				if ctx.Err() == nil {
-					wait = c.gov.onFailure(time.Now(), err)
+					wait = c.gov.onDialFailure(dialStart, time.Now(), err)
 				} else {
 					c.gov.cancelProbe(isProbe)
 				}
@@ -600,8 +604,9 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 		// retry=1: the dialer's own retry loop would spend most of the window
 		// backing off against one endpoint, and each failure is worth logging.
 		ep := c.nextEndpoint()
+		dialTimeout := max(c.gov.dialTimeout(c.config.DialTimeOut), c.config.DialTimeOut/2)
 		dialStart := time.Now()
-		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", c.config.DialTimeOut, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
+		conn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, network.NormalizeBasePath(c.config.Path)+"/channel", dialTimeout, c.config.KeepAlive, true, c.config.Token, c.userAgent, c.config.Mode, 1, 0, 0, 0, c.config.TLSVerify)
 		rel()
 		if err == nil {
 			c.gov.onSuccess(time.Now(), time.Since(dialStart))
@@ -615,6 +620,7 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 
 			c.config.TunnelStatus = fmt.Sprintf("Connected (%s)", c.config.Mode)
 			c.logger.Info("control channel re-established, pool preserved")
+			c.triggerRawProbe()
 
 			// Only the handler restarts here - poolMaintainer is still running
 			// under the same context and starting a second one would double the
@@ -625,7 +631,7 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 
 		var wait time.Duration
 		if ctx.Err() == nil {
-			wait = c.gov.onFailure(time.Now(), err)
+			wait = c.gov.onDialFailure(dialStart, time.Now(), err)
 		} else {
 			c.gov.cancelProbe(isProbe)
 		}
@@ -755,18 +761,20 @@ func (c *WsTransport) awaitDialSlot(ctx context.Context, wait time.Duration) boo
 func (c *WsTransport) tunnelDialer() {
 	g, ctx := c.gen, c.ctx
 
-	// In flight only while dialing; handed to poolConnections once established.
-	if !c.awaitDialSlot(ctx, dialSlotWait) {
-		c.logger.Debug("idle connection ceiling reached, not dialling another tunnel connection")
-		return
-	}
-
 	releaseGov, isProbe, ok := c.gov.acquire(ctx, dialKindTunnel, dialSlotWait)
 	if !ok {
-		atomic.AddInt32(&c.pendingDials, -1)
 		if ctx.Err() == nil {
 			c.owe()
 		}
+		return
+	}
+
+	// Reserve pendingDials only after dialGovernor grants a slot so goroutines
+	// queued behind rate/concurrency limits do not falsely saturate idleCeiling.
+	if !c.awaitDialSlot(ctx, dialSlotWait) {
+		c.gov.cancelProbe(isProbe)
+		releaseGov()
+		c.logger.Debug("idle connection ceiling reached, not dialling another tunnel connection")
 		return
 	}
 
@@ -783,13 +791,14 @@ func (c *WsTransport) tunnelDialer() {
 	}
 
 	// Dial to the tunnel server (retry=1 so dialGovernor controls retry pacing).
+	dialTimeout := c.gov.dialTimeout(c.config.DialTimeOut)
 	dialStart := time.Now()
-	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, c.config.DialTimeOut, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
+	tunnelConn, err := network.WebSocketDialer(ctx, ep.addr, ep.edgeIP, tunnelPath, dialTimeout, c.config.KeepAlive, c.config.Nodelay, c.config.Token, c.userAgent, c.config.Mode, 1, c.config.SO_RCVBUF, c.config.SO_SNDBUF, c.config.MSS, c.config.TLSVerify)
 	releaseGov()
 	if err != nil {
 		atomic.AddInt32(&c.pendingDials, -1)
 		if ctx.Err() == nil {
-			wait := c.gov.onFailure(time.Now(), err)
+			wait := c.gov.onDialFailure(dialStart, time.Now(), err)
 			c.logger.Errorf("tunnel server dialer: %v (backing off %s)", err, wait.Round(100*time.Millisecond))
 			c.owe() // retried by the refill once backoff expires
 		} else {
@@ -855,6 +864,9 @@ func (c *WsTransport) tunnelDialer() {
 			raw := false
 			flowID := ""
 			switch {
+			case strings.HasPrefix(remoteAddr, handlers.RawSpeedtestPrefix):
+				c.handleRawSpeedtest(tunnelConn, strings.TrimPrefix(remoteAddr, handlers.RawSpeedtestPrefix))
+				return
 			case strings.HasPrefix(remoteAddr, handlers.RawFlowReplayAttachPrefix):
 				id, mode, flags, ok := parseRawAttach(strings.TrimPrefix(remoteAddr, handlers.RawFlowReplayAttachPrefix))
 				if !ok {
@@ -973,4 +985,31 @@ func (c *WsTransport) localDialer(tunnelCon *network.WebSocketConn, remoteAddr s
 		return
 	}
 	handlers.WSConnectionHandler(ctx, false, tunnelCon, localConnection, c.logger, c.usageMonitor, int(port), c.config.Sniffer)
+}
+
+func (c *WsTransport) handleRawSpeedtest(tunnelConn *network.WebSocketConn, spec string) {
+	dirStr, secStr, ok := strings.Cut(spec, "|")
+	sec, err := strconv.Atoi(secStr)
+	if !ok || err != nil || sec < 1 || sec > 30 || (dirStr != "down" && dirStr != "up") {
+		c.logger.Infof("malformed raw speedtest spec %q", spec)
+		tunnelConn.Close()
+		return
+	}
+	left, raw := tunnelConn.Detach()
+	rc := handlers.NewDetachedRawConn(raw, left, nil)
+	defer rc.Close()
+
+	dur := time.Duration(sec) * time.Second
+	_ = rc.SetDeadline(time.Now().Add(dur + 15*time.Second))
+	switch dirStr {
+	case "down":
+		bytes, el, err := utils.SpeedtestSink(rc)
+		if err == nil {
+			_ = utils.WriteSpeedtestReport(rc, bytes, el)
+		}
+	case "up":
+		if err := utils.SpeedtestSource(rc, dur); err == nil {
+			_, _, _ = utils.ReadSpeedtestReport(rc)
+		}
+	}
 }

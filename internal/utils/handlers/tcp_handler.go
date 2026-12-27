@@ -29,10 +29,23 @@ var copyBufferPool = sync.Pool{
 	},
 }
 
-func pooledCopy(dst, src net.Conn) (int64, error) {
+// SplicePipeUsable reports whether Linux TCP-to-TCP splice(2) is enabled on
+// this host (false on non-Linux or containers with restricted tiny pipes).
+func SplicePipeUsable() bool {
+	return splicePipeUsable()
+}
+
+// PooledCopyNoSplice copies from src to dst through the shared 64 KiB buffer
+// without invoking ReadFrom/WriteTo fast paths (such as Linux splice(2) or
+// net.genericWriteTo's 32 KiB allocation).
+func PooledCopyNoSplice(dst io.Writer, src io.Reader) (int64, error) {
 	bufPtr := copyBufferPool.Get().(*[]byte)
 	defer copyBufferPool.Put(bufPtr)
-	return io.CopyBuffer(dst, src, *bufPtr)
+	return io.CopyBuffer(onlyWriter{dst}, onlyReader{src}, *bufPtr)
+}
+
+func pooledCopy(dst, src net.Conn) (int64, error) {
+	return PooledCopyNoSplice(dst, src)
 }
 
 func pooledCopyN(dst, src net.Conn, n int64) (int64, error) {
@@ -41,7 +54,7 @@ func pooledCopyN(dst, src net.Conn, n int64) (int64, error) {
 	}
 	bufPtr := copyBufferPool.Get().(*[]byte)
 	defer copyBufferPool.Put(bufPtr)
-	written, err := io.CopyBuffer(dst, io.LimitReader(src, n), *bufPtr)
+	written, err := io.CopyBuffer(onlyWriter{dst}, io.LimitReader(src, n), *bufPtr)
 	if written < n && err == nil {
 		err = io.EOF
 	}

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/musix/backhaul/internal/utils/handlers"
 )
 
 // bindForwardPort returns the port of the server's bind_addr when it can serve as
@@ -210,10 +212,12 @@ func (c *prefixConn) Write(p []byte) (int, error) {
 // bypassing Write before the first HTTP response of an Upgrade has been checked.
 func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
 	if !c.closeNon101 || c.respChecked {
-		if rf, ok := c.Conn.(io.ReaderFrom); ok {
-			return rf.ReadFrom(r)
+		if handlers.SplicePipeUsable() {
+			if rf, ok := c.Conn.(io.ReaderFrom); ok {
+				return rf.ReadFrom(r)
+			}
 		}
-		return io.Copy(struct{ io.Writer }{c.Conn}, r)
+		return handlers.PooledCopyNoSplice(c.Conn, r)
 	}
 	var total int64
 	buf := make([]byte, 32<<10)
@@ -233,11 +237,13 @@ func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
 			return total, rerr
 		}
 	}
-	if rf, ok := c.Conn.(io.ReaderFrom); ok {
-		n, err := rf.ReadFrom(r)
-		return total + n, err
+	if handlers.SplicePipeUsable() {
+		if rf, ok := c.Conn.(io.ReaderFrom); ok {
+			n, err := rf.ReadFrom(r)
+			return total + n, err
+		}
 	}
-	n, err := io.Copy(struct{ io.Writer }{c.Conn}, r)
+	n, err := handlers.PooledCopyNoSplice(c.Conn, r)
 	return total + n, err
 }
 

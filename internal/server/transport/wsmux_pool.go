@@ -410,6 +410,10 @@ func (s *WsMuxTransport) reservePlainLeg(tried map[*pooledSession]bool) (*pooled
 	if len(avail) == 0 {
 		return nil, live
 	}
+	// Prefer non-stalled sessions unconditionally when any exist, matching
+	// openStripedLegsOn: stallPenalty alone can still lose to an unprobed or
+	// higher-RTT healthy session when the stalled session has sub-ms RTT.
+	avail = withoutStalled(avail, 1)
 	// First lowest score wins, so equal scores keep registry order (as the old
 	// stable sort did).
 	best, bestScore := avail[0], placementScore(avail[0])

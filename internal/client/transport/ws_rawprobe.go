@@ -266,7 +266,7 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 		return fmt.Errorf("%w: %v", errRawProbeTransient, err)
 	}
 	if c.gov.isEnabled() {
-		c.gov.onSuccess(time.Now(), time.Since(dialStart))
+		c.gov.onDialSuccess(dialStart, time.Now(), time.Since(dialStart))
 	} else {
 		c.gov.cancelProbe(isProbe)
 	}

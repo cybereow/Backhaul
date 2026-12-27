@@ -52,6 +52,7 @@ type dialGovernor struct {
 	nextAt          time.Time
 	backoffUntil    time.Time
 	failures        int
+	failEpoch       uint64
 	upgradeTimeouts int
 	lastFailAt      time.Time
 	lastSuccessAt   time.Time
@@ -256,6 +257,10 @@ func (g *dialGovernor) cancelProbe(isProbe bool) {
 }
 
 func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
+	g.onDialSuccess(time.Time{}, now, dialDur)
+}
+
+func (g *dialGovernor) onDialSuccess(dialStart, now time.Time, dialDur time.Duration) {
 	if !g.isEnabled() {
 		return
 	}
@@ -264,7 +269,12 @@ func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
 
 	g.probing = false
 	g.lastSuccessAt = now
-	g.upgradeTimeouts = 0
+	// Do not let an in-flight dial that began BEFORE the latest failure clear
+	// the newly established failure count or mandatory backoff.
+	staleSuccess := !dialStart.IsZero() && !g.lastFailAt.IsZero() && dialStart.Before(g.lastFailAt)
+	if !staleSuccess {
+		g.upgradeTimeouts = 0
+	}
 	if dialDur > 0 {
 		if g.minDialRTT == 0 || dialDur < g.minDialRTT || now.Sub(g.minRTTAt) > minRTTWindow {
 			g.minDialRTT = dialDur
@@ -275,6 +285,11 @@ func (g *dialGovernor) onSuccess(now time.Time, dialDur time.Duration) {
 		} else {
 			g.srtt = (g.srtt*4 + dialDur) / 5
 		}
+	}
+
+	if staleSuccess {
+		g.notifyLocked()
+		return
 	}
 
 	if g.failures > 0 {
@@ -409,9 +424,12 @@ func (g *dialGovernor) onDialFailure(dialStart, now time.Time, err error) time.D
 		g.ssthresh = max(1.0, g.cwnd*0.5)
 	}
 	g.cwnd = 1.0
-	g.currentRate = max(0.5, g.currentRate*0.5)
-	g.maxRate = max(1.0, min(g.maxRate, g.currentRate*2.0))
+	rateFloor := min(0.5, g.ceilRate)
+	maxRateFloor := min(1.0, g.ceilRate)
+	g.currentRate = min(g.ceilRate, max(rateFloor, g.currentRate*0.5))
+	g.maxRate = min(g.ceilRate, max(maxRateFloor, min(g.maxRate, g.currentRate*2.0)))
 	g.failures++
+	g.failEpoch++
 	if g.failures > 6 {
 		g.failures = 6
 	}
@@ -544,7 +562,11 @@ func (g *dialGovernor) acquire(ctx context.Context, kind dialKind, maxWait time.
 			continue
 		}
 
-		rateInterval := time.Duration(float64(time.Second) / max(0.5, g.currentRate))
+		effRate := min(g.ceilRate, max(min(0.5, g.ceilRate), g.currentRate))
+		if effRate <= 0 {
+			effRate = 0.5
+		}
+		rateInterval := time.Duration(float64(time.Second) / effRate)
 		interval := rateInterval
 		if g.srtt > 0 {
 			if rttInterval := g.srtt / time.Duration(maxInFlight); rttInterval > interval {
@@ -572,16 +594,51 @@ func (g *dialGovernor) acquire(ctx context.Context, kind dialKind, maxWait time.
 		if isProbe {
 			g.probing = true
 		}
+		epoch := g.failEpoch
+		wake := g.wake
 		g.mu.Unlock()
 
 		if wait > 0 {
-			t := time.NewTimer(wait)
-			select {
-			case <-t.C:
-			case <-ctx.Done():
-				t.Stop()
+			invalidated := false
+			for {
+				rem := time.Until(launch)
+				if rem <= 0 {
+					break
+				}
+				t := time.NewTimer(rem)
+				select {
+				case <-t.C:
+				case <-wake:
+					t.Stop()
+					g.mu.Lock()
+					invalidated = (kind != dialKindControl && g.controlDown.Load()) ||
+						g.failEpoch != epoch ||
+						time.Now().Before(g.backoffUntil)
+					wake = g.wake
+					g.mu.Unlock()
+					if invalidated {
+						break
+					}
+					continue
+				case <-ctx.Done():
+					t.Stop()
+					g.releaseSlot(isProbe, true)
+					return nil, false, false
+				}
+				break
+			}
+			// Revalidate after sleeping so a newly established backoff,
+			// failure epoch, or controlDown never lets a stale reservation fire.
+			if !invalidated {
+				g.mu.Lock()
+				invalidated = (kind != dialKindControl && g.controlDown.Load()) ||
+					g.failEpoch != epoch ||
+					time.Now().Before(g.backoffUntil)
+				g.mu.Unlock()
+			}
+			if invalidated {
 				g.releaseSlot(isProbe, true)
-				return nil, false, false
+				continue
 			}
 		}
 

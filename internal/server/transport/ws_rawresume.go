@@ -31,13 +31,14 @@ func parseRawFlowID(s string) (uint64, bool) {
 }
 
 type rawResumableFlow struct {
-	id         uint64
-	sw         *handlers.PumpSwapper
-	g          *wsGeneration
-	userConn   net.Conn
-	entry      *flowSocketEntry
-	remoteAddr string
-	replay     bool
+	id           uint64
+	sw           *handlers.PumpSwapper
+	g            *wsGeneration
+	userConn     net.Conn
+	entry        *flowSocketEntry
+	remoteAddr   string
+	replay       bool
+	allowOffload bool
 
 	mu      sync.Mutex
 	born    time.Time
@@ -46,6 +47,32 @@ type rawResumableFlow struct {
 
 	bulkTried         atomic.Bool
 	stripeLegsClaimed atomic.Int32
+	pendingExtraSlots atomic.Int32
+}
+
+func (f *rawResumableFlow) consumePendingExtraSlot() bool {
+	for {
+		cur := f.pendingExtraSlots.Load()
+		if cur <= 0 {
+			return false
+		}
+		if f.pendingExtraSlots.CompareAndSwap(cur, cur-1) {
+			return true
+		}
+	}
+}
+
+func (f *rawResumableFlow) ownStripeLegSlot(total *atomic.Int32, preReserved bool) func() {
+	if !preReserved {
+		total.Add(1)
+	}
+	f.stripeLegsClaimed.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			f.releaseOneStripeLeg(total)
+		})
+	}
 }
 
 func (f *rawResumableFlow) releaseOneStripeLeg(total *atomic.Int32) {
@@ -130,15 +157,16 @@ func (s *WsTransport) runRawResumableFlow(
 	}
 
 	f := &rawResumableFlow{
-		id:         flowID,
-		sw:         sw,
-		g:          g,
-		userConn:   userConn,
-		entry:      entry,
-		remoteAddr: remoteAddr,
-		replay:     grant != nil,
-		born:       bornAt,
-		curDead:    leg.DeadCh(),
+		id:           flowID,
+		sw:           sw,
+		g:            g,
+		userConn:     userConn,
+		entry:        entry,
+		remoteAddr:   remoteAddr,
+		replay:       grant != nil,
+		allowOffload: allowOffload,
+		born:         bornAt,
+		curDead:      leg.DeadCh(),
 	}
 	if allowOffload && (s.config.RawStripe >= 2 || s.config.RawSplitDir) {
 		sw.OnBulkTrigger(func() bool {
@@ -149,6 +177,9 @@ func (s *WsTransport) runRawResumableFlow(
 		})
 	}
 	defer func() {
+		if n := f.pendingExtraSlots.Swap(0); n > 0 {
+			s.activeStripeLegs.Add(-n)
+		}
 		if n := f.stripeLegsClaimed.Swap(0); n > 0 {
 			s.activeStripeLegs.Add(-n)
 		}
@@ -297,8 +328,16 @@ func (s *WsTransport) driveRawResume(ctx context.Context, f *rawResumableFlow) {
 
 		backoff := 50 * time.Millisecond
 		started := time.Now()
-		needReq := true
+		lastReq := time.Time{}
 		for attempt := 1; ; attempt++ {
+			// Request a fresh tunnel on the first attempt and periodically on
+			// subsequent attempts if the pool still cannot yield a raw tunnel
+			// (e.g. a nonblocking request was dropped or the idle pool holds
+			// framed-only connections).
+			needReq := lastReq.IsZero() || time.Since(lastReq) >= max(backoff, time.Second)
+			if needReq {
+				lastReq = time.Now()
+			}
 			err := s.resumeRawOnce(ctx, f, needReq)
 			if err == nil {
 				s.moves.Add(1)
@@ -312,10 +351,9 @@ func (s *WsTransport) driveRawResume(ctx context.Context, f *rawResumableFlow) {
 			s.logger.Debugf("raw flow %016x: resume attempt %d: %v", f.id, attempt, err)
 			maxBackoff := time.Second
 			if errors.Is(err, errNoTunnel) {
-				needReq = false
 				maxBackoff = 4 * time.Second
 			} else {
-				needReq = true
+				lastReq = time.Time{}
 			}
 			select {
 			case <-f.sw.DoneWait():
@@ -388,7 +426,11 @@ func (s *WsTransport) reopenRawFlow(ctx context.Context, f *rawResumableFlow) er
 	if err != nil {
 		return err
 	}
-	msg := fmt.Sprintf("%s%s|%s", handlers.RawFlowReplayPrefix, formatRawFlowID(f.id), f.remoteAddr)
+	prefix := handlers.RawFlowReplayPrefix
+	if f.allowOffload {
+		prefix = handlers.RawFlowReplayOffloadPrefix
+	}
+	msg := fmt.Sprintf("%s%s|%s", prefix, formatRawFlowID(f.id), f.remoteAddr)
 	if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
 		tc.conn.Close()
 		g.release(tc.conn)
@@ -539,7 +581,13 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 				continue
 			}
 			left, raw := claimed[i].tc.conn.Detach()
-			leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(claimed[i].tc.conn) })
+			reserved--
+			releaseSlot := f.ownStripeLegSlot(&s.activeStripeLegs, true)
+			connRef := claimed[i].tc.conn
+			leg := handlers.NewDetachedRawConn(raw, left, func() {
+				releaseSlot()
+				g.release(connRef)
+			})
 			claimed[i].leg = leg
 			claimed[i].raw = raw
 			vwg.Add(1)
@@ -582,32 +630,44 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 		s.clampActiveFlowSockets(f.userConn)
 
 		upBaseline, _ := f.sw.BaselineRates()
-		requestAddLeg := func(rctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
+		claimExtraLeg := func(rctx context.Context, preReserved bool) (net.Conn, time.Time, bool, error) {
 			tc, err := s.claimRawTunnelWithGen(rctx, g, 2*time.Second)
 			if err != nil {
-				return nil, time.Time{}, err
+				return nil, time.Time{}, false, err
 			}
 			msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSpliceAddLeg, 0)
 			if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
 				tc.conn.Close()
 				g.release(tc.conn)
-				return nil, time.Time{}, err
+				return nil, time.Time{}, false, err
 			}
 			left, raw := tc.conn.Detach()
-			leg := handlers.NewDetachedRawConn(raw, left, func() { g.release(tc.conn) })
+			releaseSlot := f.ownStripeLegSlot(&s.activeStripeLegs, preReserved)
+			leg := handlers.NewDetachedRawConn(raw, left, func() {
+				releaseSlot()
+				g.release(tc.conn)
+			})
 			_ = leg.SetDeadline(time.Now().Add(handlers.PromoteHandshakeTimeout / 2))
 			accept, _, err := utils.ReadAttachVerdict(leg)
 			if err != nil || !accept {
 				leg.Close()
 				if err != nil {
-					return nil, time.Time{}, err
+					return nil, time.Time{}, true, err
 				}
-				return nil, time.Time{}, errAttachRefused
+				return nil, time.Time{}, true, errAttachRefused
 			}
 			_ = leg.SetDeadline(time.Time{})
 			s.clampStripeFlowSockets(raw)
 			s.clampActiveFlowSockets(f.userConn)
-			return leg, tc.born, nil
+			return leg, tc.born, true, nil
+		}
+		requestAddLeg := func(rctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
+			preReserved := f.consumePendingExtraSlot()
+			leg, born, slotConsumed, err := claimExtraLeg(rctx, preReserved)
+			if err != nil && preReserved && !slotConsumed {
+				f.pendingExtraSlots.Add(1)
+			}
+			return leg, born, err
 		}
 		var createdPump *handlers.SpliceStripePump
 		maxLegs := s.config.RawStripe * 2
@@ -628,14 +688,13 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 					if !s.tryReserveExtraStripeLeg(s.config.RawStripe) {
 						return false
 					}
-					f.stripeLegsClaimed.Add(1)
+					f.pendingExtraSlots.Add(1)
 					return true
 				},
 				ReleaseExtraLeg: func() {
-					f.releaseOneStripeLeg(&s.activeStripeLegs)
-				},
-				OnLegRetired: func() {
-					f.releaseOneStripeLeg(&s.activeStripeLegs)
+					if f.consumePendingExtraSlot() {
+						s.activeStripeLegs.Add(-1)
+					}
 				},
 			}, specs)
 			createdPump = pump
@@ -647,12 +706,11 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			}
 			f.sw.ClearBulkTrigger()
 		} else {
-			extra := reserved - int32(len(claimed))
-			f.stripeLegsClaimed.Store(int32(len(claimed)))
+			extra := reserved
+			reserved = 0
 			s.moves.Add(1)
 			s.logger.Infof("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
 			if extra > 0 && createdPump != nil {
-				reserved = 0
 				g.start(func() {
 					remaining := extra
 					added := 0
@@ -689,7 +747,10 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 								return
 							}
 						}
-						leg, born, err := requestAddLeg(scaleCtx, network.DirAny)
+						leg, born, slotConsumed, err := claimExtraLeg(scaleCtx, true)
+						if slotConsumed {
+							remaining--
+						}
 						if err != nil {
 							if scaleCtx.Err() == nil && retries > 0 {
 								retries--
@@ -701,16 +762,11 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 							leg.Close()
 							return
 						}
-						f.stripeLegsClaimed.Add(1)
-						remaining--
 						added++
 					}
 				})
-			} else {
-				if extra != 0 {
-					s.activeStripeLegs.Add(-extra)
-				}
-				reserved = 0
+			} else if extra > 0 {
+				s.activeStripeLegs.Add(-extra)
 			}
 		}
 		return

@@ -79,6 +79,11 @@ func newSplicePipe(requestedCap int) (*splicePipe, error) {
 	} else if v, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETPIPE_SZ, 0); err == nil && v > 0 {
 		actualCap = v
 	}
+	if actualCap < minSplicePipeSize() {
+		_ = unix.Close(fds[0])
+		_ = unix.Close(fds[1])
+		return nil, errSpliceUnsupported
+	}
 	return &splicePipe{
 		rfd:      fds[0],
 		wfd:      fds[1],

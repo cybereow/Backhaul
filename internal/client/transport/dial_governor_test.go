@@ -343,3 +343,41 @@ func TestDialGovernorAdaptiveDialTimeout(t *testing.T) {
 		t.Fatalf("streak>=2 dialTimeout = %v, want %v", got, configured)
 	}
 }
+
+func TestDialGovernorFractionalMaxDialRateCeiling(t *testing.T) {
+	g := newDialGovernor(true, 8, 1, 0.1)
+	now := time.Now()
+	g.onDialFailure(now, now.Add(100*time.Millisecond), errors.New("429 too many requests"))
+
+	g.mu.Lock()
+	cur := g.currentRate
+	maxR := g.maxRate
+	g.mu.Unlock()
+	if cur > 0.1+1e-9 {
+		t.Fatalf("currentRate = %v exceeded operator ceiling 0.1", cur)
+	}
+	if maxR > 0.1+1e-9 {
+		t.Fatalf("maxRate = %v exceeded operator ceiling 0.1", maxR)
+	}
+}
+
+func TestDialGovernorStaleSuccessDoesNotClearNewFailure(t *testing.T) {
+	g := newDialGovernor(true, 8, 1, 0)
+	now := time.Now()
+	// Failure occurs at t=1s.
+	g.onDialFailure(now.Add(900*time.Millisecond), now.Add(time.Second), errors.New("429 too many requests"))
+	g.mu.Lock()
+	failBefore := g.failures
+	backoffBefore := g.backoffUntil
+	g.mu.Unlock()
+
+	// A dial that started at t=0.5s (before failure at t=1s) finishes at t=1.2s (dur=700ms).
+	g.onDialSuccess(now.Add(500*time.Millisecond), now.Add(1200*time.Millisecond), 700*time.Millisecond)
+	g.mu.Lock()
+	failAfter := g.failures
+	backoffAfter := g.backoffUntil
+	g.mu.Unlock()
+	if failAfter != failBefore || !backoffAfter.Equal(backoffBefore) {
+		t.Fatalf("stale success cleared failure state: failures %d->%d backoff %v->%v", failBefore, failAfter, backoffBefore, backoffAfter)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/musix/backhaul/config"
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/handlers"
 	"github.com/musix/backhaul/internal/utils/network"
@@ -45,7 +46,7 @@ func parseRawAttach(s string) (flowID uint64, mode, flags byte, ok bool) {
 	return id, byte(m), byte(f), true
 }
 
-func (c *WsTransport) localDialerRawResumable(g *wsGeneration, tunnelCon *network.WebSocketConn, remoteAddr string, port int, flowID uint64, replay bool) {
+func (c *WsTransport) localDialerRawResumable(g *wsGeneration, tunnelCon *network.WebSocketConn, remoteAddr string, port int, flowID uint64, replay, allowOffload bool) {
 	ctx := c.ctx
 	recvBuf, sendBuf := localBufSizes(remoteAddr, true)
 
@@ -127,8 +128,12 @@ func (c *WsTransport) localDialerRawResumable(g *wsGeneration, tunnelCon *networ
 		if w := c.config.ResumeWindow; w != 0 {
 			swapper.SetResumeWindow(w)
 		}
-		if c.config.RawStripe < 2 && !c.config.RawSplitDir {
-			swapper.EnableRawSpliceOffload()
+		if allowOffload && c.config.Mode == config.WS {
+			if c.config.RawStripe < 2 && !c.config.RawSplitDir {
+				swapper.EnableRawSpliceOffload()
+			} else {
+				swapper.AllowRawSpliceOffload()
+			}
 		}
 	}
 

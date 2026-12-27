@@ -1,13 +1,16 @@
 package network
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
@@ -297,6 +300,26 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, path 
 			}
 		}
 		return nil
+	}
+	// gobwas/ws invokes OnStatusError (not OnHeader) on non-101 responses such
+	// as 429/503, so parse bounded MIME headers here to capture Retry-After.
+	dialer.OnStatusError = func(_ int, _ []byte, resp io.Reader) {
+		if resp == nil {
+			return
+		}
+		tp := textproto.NewReader(bufio.NewReader(io.LimitReader(resp, 16<<10)))
+		if _, err := tp.ReadLine(); err != nil {
+			return
+		}
+		hdr, err := tp.ReadMIMEHeader()
+		if err != nil && len(hdr) == 0 {
+			return
+		}
+		if v := hdr.Get("Retry-After"); v != "" {
+			if d := parseRetryAfter(v); d > 0 {
+				retryAfter = d
+			}
+		}
 	}
 
 	// Dial to the WebSocket server

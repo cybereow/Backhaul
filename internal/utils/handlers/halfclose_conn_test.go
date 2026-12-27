@@ -588,6 +588,7 @@ func TestHalfCloseRawSwitchHandoff(t *testing.T) {
 
 	wr := newHalfCloseConn(a)
 	rd := newHalfCloseConn(b)
+	rd.AllowRawSwitch()
 
 	go func() {
 		_, _ = wr.Write([]byte("framed-"))

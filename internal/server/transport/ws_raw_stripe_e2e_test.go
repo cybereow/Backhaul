@@ -143,3 +143,61 @@ func TestWSRawSpliceStripeDownloadOnlyE2E(t *testing.T) {
 	require.Equal(t, wantSum, sha256.Sum256(got))
 	require.GreaterOrEqual(t, srv.moves.Load(), int64(1), "expected download-only sustained bulk flow to promote to splice stripe")
 }
+
+func TestWSRawHalfClosePreservesFullReply(t *testing.T) {
+	for _, stripe := range []int{3, 0} {
+		name := "split"
+		if stripe >= 2 {
+			name = "stripe"
+		}
+		t.Run(name, func(t *testing.T) {
+			chunk := make([]byte, 1280<<10)
+			_, _ = rand.Read(chunk)
+			var wantHash = sha256.New()
+			for i := 0; i < 4; i++ {
+				wantHash.Write(chunk)
+			}
+			wantSum := wantHash.Sum(nil)
+
+			addr, srv, _ := startWsE2EOpts(t, func(c net.Conn) {
+				defer c.Close()
+				req, _ := io.ReadAll(c)
+				if string(req) == "p" {
+					_, _ = c.Write(req)
+					return
+				}
+				for i := 0; i < 4; i++ {
+					if _, err := c.Write(chunk); err != nil {
+						return
+					}
+					time.Sleep(520 * time.Millisecond)
+				}
+			}, e2eOpts{
+				raw:               true,
+				pool:              8,
+				poolMax:           32,
+				maxAge:            20 * time.Second,
+				serverRawStripe:   stripe,
+				clientRawStripe:   stripe,
+				serverRawSplitDir: stripe == 0,
+				clientRawSplitDir: stripe == 0,
+			})
+
+			conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+
+			_, err = conn.Write([]byte("request"))
+			require.NoError(t, err)
+			require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+
+			gotHash := sha256.New()
+			n, err := io.Copy(gotHash, conn)
+			require.NoError(t, err)
+			require.Equal(t, int64(4*len(chunk)), n)
+			require.Equal(t, wantSum, gotHash.Sum(nil))
+			require.GreaterOrEqual(t, srv.moves.Load(), int64(1), "expected half-closed flow to promote cleanly")
+		})
+	}
+}

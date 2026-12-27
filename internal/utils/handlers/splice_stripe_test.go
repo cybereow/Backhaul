@@ -1022,3 +1022,122 @@ func TestSpliceStripeAddLegBeforeRunDirect(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSpliceStripeSingleLegEOFDoesNotDeadlock(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	legA, legB := stripeTCPPair(t)
+	now := time.Now()
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{{Conn: legA, Born: now, Dir: network.DirAny}})
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{{Conn: legB, Born: now, Dir: network.DirAny}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); pA.RunDirect(ctx, pumpAApp) }()
+		go func() { defer wg.Done(); pB.RunDirect(ctx, pumpBApp) }()
+		wg.Wait()
+		close(done)
+	}()
+
+	payload := []byte("hello-single-leg-eof")
+	go func() {
+		_, _ = appASide.Write(payload)
+		_ = appASide.CloseWrite()
+	}()
+	got, err := io.ReadAll(appBSide)
+	if err != nil {
+		t.Fatalf("appB read: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("got %q, want %q", got, payload)
+	}
+	_ = appBSide.CloseWrite()
+	_, _ = io.ReadAll(appASide)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("single-leg SpliceStripePump deadlocked on EOF")
+	}
+}
+
+func TestSpliceStripeCloseBeforeRunDirectExitsImmediately(t *testing.T) {
+	appA, _ := stripeTCPPair(t)
+	legA, _ := stripeTCPPair(t)
+	p := NewSpliceStripePump(SpliceStripeConfig{}, []SpliceStripeLegSpec{{Conn: legA}})
+	_ = p.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		p.RunDirect(ctx, appA)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("RunDirect kept running after Close was called before start")
+	}
+}
+
+func TestSpliceStripeOOOSmallChunksDoNotPinFullSlabs(t *testing.T) {
+	a, b := stripeTCPPair(t)
+	p := NewSpliceStripePump(SpliceStripeConfig{}, nil)
+	l := &stripeLeg{conn: a}
+	p.oooBytes = 64
+	go func() {
+		_, _ = b.Write(make([]byte, 64))
+	}()
+	for i := 1; i <= 64; i++ {
+		if !p.drainOOOChunk(l, stripeFlagData, uint64(i), 1) {
+			t.Fatalf("drainOOOChunk %d failed", i)
+		}
+	}
+	var totalCap int
+	for _, e := range p.ooo {
+		totalCap += cap(e.data)
+	}
+	if totalCap > 4096 {
+		t.Fatalf("small OOO chunks pinned %d backing bytes (charged=%d), want <= 4096", totalCap, p.oooBytes)
+	}
+	if p.oooBytes != 64 {
+		t.Fatalf("oooBytes = %d, want 64", p.oooBytes)
+	}
+}
+
+func TestSplitDirPumpCloseUnblocksRunDirectAfterPeerHalfClose(t *testing.T) {
+	app, _ := stripeTCPPair(t)
+	up, _ := stripeTCPPair(t)
+	down, peer := stripeTCPPair(t)
+	p := NewSplitDirPump(up, down, nil, 0, false)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		p.RunDirect(ctx, app)
+		close(done)
+	}()
+
+	_ = peer.CloseWrite()
+	time.Sleep(50 * time.Millisecond)
+	_ = p.Close()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		_ = app.Close()
+		<-done
+		t.Fatal("SplitDirPump.RunDirect remained blocked after Close and cancel")
+	}
+}

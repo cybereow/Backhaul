@@ -32,10 +32,19 @@ func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
 }
 
+// upgradeWrapper marks wrappers that exist solely for the HTTP upgrade
+// handshake (bufferedConn, orderedUpgradeConn). WebSocketConn.Detach peels
+// ONLY these wrappers so TLS layers (such as go-openssl, which also exposes
+// UnderlyingConn) and healthTrackingConn are never stripped off the data path.
+type upgradeWrapper interface {
+	unwrapUpgradeConn() net.Conn
+}
+
 // UnderlyingConn exposes the socket for read-only inspection (TCP_INFO): see
 // underlyingTCP. It is deliberately not NetConn, which other code takes as leave
 // to act on the socket directly.
-func (b *bufferedConn) UnderlyingConn() net.Conn { return b.Conn }
+func (b *bufferedConn) UnderlyingConn() net.Conn    { return b.Conn }
+func (b *bufferedConn) unwrapUpgradeConn() net.Conn { return b.Conn }
 
 type WebSocketConn struct {
 	net.Conn
@@ -193,16 +202,15 @@ func (c *WebSocketConn) Detach() ([]byte, net.Conn) {
 		}
 		conn = bc.Conn
 	}
-	// Peel off the wrappers that exist only for the upgrade handshake (see
-	// orderedUpgradeConn): once it is over they only hide the socket - and its
-	// CloseWrite, without which a half-close becomes a full close that cuts the
-	// peer's data short - from whoever copies the bytes.
+	// Peel off only the wrappers that exist solely for the upgrade handshake
+	// (bufferedConn, orderedUpgradeConn). Never peel generic UnderlyingConn()
+	// or we would strip TLS (go-openssl) or healthTrackingConn.
 	for {
-		u, ok := conn.(interface{ UnderlyingConn() net.Conn })
+		u, ok := conn.(upgradeWrapper)
 		if !ok {
 			break
 		}
-		conn = u.UnderlyingConn()
+		conn = u.unwrapUpgradeConn()
 	}
 	c.pongMu.Lock()
 	c.pongClosed = true
@@ -216,12 +224,26 @@ func (c *WebSocketConn) Detach() ([]byte, net.Conn) {
 	return left, conn
 }
 
+func hasHealthTrackingConn(c net.Conn) bool {
+	for i := 0; i < 8 && c != nil; i++ {
+		if _, ok := c.(*healthTrackingConn); ok {
+			return true
+		}
+		if u, ok := c.(upgradeWrapper); ok {
+			c = u.unwrapUpgradeConn()
+			continue
+		}
+		break
+	}
+	return false
+}
+
 func (c *WebSocketConn) Close() error {
 	c.pongMu.Lock()
 	c.pongClosed = true
 	c.pongQueue = nil
 	c.pongMu.Unlock()
-	if c.state == ws.StateClientSide {
+	if c.state == ws.StateClientSide && !hasHealthTrackingConn(c.Conn) {
 		RecordConnTCPHealth(c.Conn)
 	}
 	return c.Conn.Close()

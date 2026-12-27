@@ -47,5 +47,19 @@ func (c *pendingPrefixConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+func (c *pendingPrefixConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+func (c *pendingPrefixConn) CloseRead() error {
+	if cr, ok := c.Conn.(interface{ CloseRead() error }); ok {
+		return cr.CloseRead()
+	}
+	return nil
+}
+
 func (c *pendingPrefixConn) NetConn() net.Conn    { return c.Conn }
 func (c *pendingPrefixConn) HasPendingLeft() bool { return len(c.prefix) > 0 }

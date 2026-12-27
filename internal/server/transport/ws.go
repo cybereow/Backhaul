@@ -1246,7 +1246,11 @@ func (s *WsTransport) handleLoop() {
 						raw3ID = newFlowID()
 						raw3Grant = handlers.DefaultReplayBudget.Open(false)
 						if raw3Grant != nil {
-							open = handlers.RawFlowReplayPrefix + formatRawFlowID(raw3ID) + "|" + open
+							prefix := handlers.RawFlowReplayPrefix
+							if allowOffload {
+								prefix = handlers.RawFlowReplayOffloadPrefix
+							}
+							open = prefix + formatRawFlowID(raw3ID) + "|" + open
 						} else {
 							open = handlers.RawFlowNoReplayPrefix + formatRawFlowID(raw3ID) + "|" + open
 						}

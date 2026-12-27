@@ -105,14 +105,15 @@ type halfCloseConn struct {
 
 	// mu guards the state below. sendEnded is only set after END has been
 	// written, so the "both ended" close can never overtake an unsent END.
-	mu          sync.Mutex
-	sendEnded   bool
-	sendAborted bool
-	sendRaw     bool
-	recvEnded   bool
-	recvRaw     bool
-	closed      bool  // Close called or stream failed; further I/O fails
-	wpoison     error // a record was cut short mid-write: framing is lost
+	mu             sync.Mutex
+	allowRawSwitch bool
+	sendEnded      bool
+	sendAborted    bool
+	sendRaw        bool
+	recvEnded      bool
+	recvRaw        bool
+	closed         bool  // Close called or stream failed; further I/O fails
+	wpoison        error // a record was cut short mid-write: framing is lost
 
 	ackFn     func(uint64) // receiver of the peer's ACK records; nil = ACKs are a protocol error
 	serveOnce sync.Once
@@ -233,7 +234,7 @@ func (c *halfCloseConn) readHeader() error {
 		}
 	case typ == hcAbort && length == 0:
 		c.fail(errHalfCloseAborted)
-	case typ == hcRawSwitch && length == 0:
+	case typ == hcRawSwitch && length == 0 && c.rawSwitchAllowed():
 		c.rerr = ErrHalfCloseRawSwitch
 		c.mu.Lock()
 		c.recvRaw = true
@@ -242,6 +243,28 @@ func (c *halfCloseConn) readHeader() error {
 		c.fail(fmt.Errorf("halfclose: protocol error (type 0x%02x, length %d): %w", typ, length, io.ErrUnexpectedEOF))
 	}
 	return nil
+}
+
+func (c *halfCloseConn) rawSwitchAllowed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.allowRawSwitch
+}
+
+// AllowRawSwitch authorizes this half-close envelope to accept incoming
+// hcRawSwitch records (for RAW3 flows where splice offload is permitted).
+func (c *halfCloseConn) AllowRawSwitch() {
+	c.mu.Lock()
+	c.allowRawSwitch = true
+	c.mu.Unlock()
+}
+
+// SendPoisoned reports whether a previous partial write left the framed stream
+// desynchronized (so replay cannot safely assume zero bytes hit the wire).
+func (c *halfCloseConn) SendPoisoned() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wpoison != nil
 }
 
 func (c *halfCloseConn) hasAckFn() bool {

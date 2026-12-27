@@ -104,7 +104,8 @@ type orderedUpgradeConn struct {
 
 // UnderlyingConn exposes the socket for read-only inspection (TCP_INFO): see
 // underlyingTCP.
-func (c *orderedUpgradeConn) UnderlyingConn() net.Conn { return c.Conn }
+func (c *orderedUpgradeConn) UnderlyingConn() net.Conn    { return c.Conn }
+func (c *orderedUpgradeConn) unwrapUpgradeConn() net.Conn { return c.Conn }
 
 func (c *orderedUpgradeConn) Write(p []byte) (int, error) {
 	if c.done {

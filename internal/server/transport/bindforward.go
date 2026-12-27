@@ -170,42 +170,164 @@ type prefixConn struct {
 	pre         *bytes.Buffer
 	closeNon101 bool
 	respChecked bool
+	respBuf     []byte
 }
 
-// Write injects "Connection: close" on the first HTTP response of a rejected
+const maxPrefixRespHeaderBytes = 64 << 10
+
+// rewriteNon101Headers enforces "Connection: close" on a single complete HTTP
+// response header block (excluding the trailing "\r\n\r\n"), replacing any
+// existing Connection header values (such as "keep-alive").
+func rewriteNon101Headers(hdr []byte) []byte {
+	lines := bytes.Split(hdr, []byte("\r\n"))
+	if len(lines) == 0 {
+		return hdr
+	}
+	var out bytes.Buffer
+	out.Grow(len(hdr) + len("\r\nConnection: close"))
+	out.Write(lines[0])
+	for _, line := range lines[1:] {
+		if colon := bytes.IndexByte(line, ':'); colon > 0 {
+			name := bytes.TrimSpace(line[:colon])
+			if bytes.EqualFold(name, []byte("connection")) {
+				continue
+			}
+		}
+		out.WriteString("\r\n")
+		out.Write(line)
+	}
+	out.WriteString("\r\nConnection: close")
+	return out.Bytes()
+}
+
+func parseHTTPStatusCode(statusLine []byte) (int, bool) {
+	if !bytes.HasPrefix(statusLine, []byte("HTTP/")) {
+		return 0, false
+	}
+	sp := bytes.IndexByte(statusLine, ' ')
+	if sp < 0 {
+		return 0, false
+	}
+	rest := bytes.TrimLeft(statusLine[sp+1:], " ")
+	if len(rest) < 3 {
+		return 0, false
+	}
+	code, err := strconv.Atoi(string(rest[:3]))
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func writeAllConn(c net.Conn, b []byte) error {
+	for len(b) > 0 {
+		n, err := c.Write(b)
+		if n > 0 {
+			b = b[n:]
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Write injects "Connection: close" on the final HTTP response of a rejected
 // Upgrade (non-101) so an upstream reverse proxy cannot reuse the hijacked
-// socket for subsequent requests (e.g. /pull/socket/tunnel).
+// socket for subsequent requests (e.g. /pull/socket/tunnel). Handles headers
+// split across writes, replaces existing "Connection: keep-alive", and skips
+// 1xx interim responses (e.g. 103 Early Hints) to inspect the final response.
 func (c *prefixConn) Write(p []byte) (int, error) {
 	if !c.closeNon101 || c.respChecked {
 		return c.Conn.Write(p)
 	}
-	c.respChecked = true
-	if bytes.HasPrefix(p, []byte("HTTP/")) {
-		if lineEnd := bytes.Index(p, []byte("\r\n")); lineEnd > 0 {
-			statusLine := p[:lineEnd]
-			if !bytes.Contains(statusLine, []byte(" 101 ")) {
-				if hdrEnd := bytes.Index(p, []byte("\r\n\r\n")); hdrEnd >= lineEnd {
-					if !bytes.Contains(bytes.ToLower(p[:hdrEnd]), []byte("\r\nconnection:")) {
-						out := make([]byte, 0, len(p)+len("\r\nConnection: close"))
-						out = append(out, p[:hdrEnd]...)
-						out = append(out, "\r\nConnection: close"...)
-						out = append(out, p[hdrEnd:]...)
-						for len(out) > 0 {
-							n, err := c.Conn.Write(out)
-							if n > 0 {
-								out = out[n:]
-							}
-							if err != nil {
-								return 0, err
-							}
-						}
-						return len(p), nil
-					}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	c.respBuf = append(c.respBuf, p...)
+
+	for !c.respChecked && len(c.respBuf) > 0 {
+		// Wait until we can decide whether this is an HTTP response.
+		if len(c.respBuf) < 5 {
+			if bytes.HasPrefix([]byte("HTTP/"), c.respBuf) {
+				return len(p), nil
+			}
+			// Not an HTTP response: flush raw and stop inspecting.
+			raw := c.respBuf
+			c.respBuf = nil
+			c.respChecked = true
+			if err := writeAllConn(c.Conn, raw); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+		if !bytes.HasPrefix(c.respBuf, []byte("HTTP/")) {
+			raw := c.respBuf
+			c.respBuf = nil
+			c.respChecked = true
+			if err := writeAllConn(c.Conn, raw); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+
+		hdrEnd := bytes.Index(c.respBuf, []byte("\r\n\r\n"))
+		if hdrEnd < 0 {
+			if len(c.respBuf) > maxPrefixRespHeaderBytes {
+				raw := c.respBuf
+				c.respBuf = nil
+				c.respChecked = true
+				if err := writeAllConn(c.Conn, raw); err != nil {
+					return 0, err
 				}
 			}
+			return len(p), nil
 		}
+
+		lineEnd := bytes.Index(c.respBuf[:hdrEnd], []byte("\r\n"))
+		statusLine := c.respBuf[:hdrEnd]
+		if lineEnd >= 0 {
+			statusLine = c.respBuf[:lineEnd]
+		}
+		code, ok := parseHTTPStatusCode(statusLine)
+		if !ok || code == http.StatusSwitchingProtocols {
+			raw := c.respBuf
+			c.respBuf = nil
+			c.respChecked = true
+			if err := writeAllConn(c.Conn, raw); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+
+		// Interim 1xx (e.g. 100 Continue, 103 Early Hints): forward untouched
+		// and continue inspecting the next response header block.
+		if code >= 100 && code < 200 {
+			blockEnd := hdrEnd + 4
+			interim := c.respBuf[:blockEnd]
+			rest := append([]byte(nil), c.respBuf[blockEnd:]...)
+			c.respBuf = rest
+			if err := writeAllConn(c.Conn, interim); err != nil {
+				return 0, err
+			}
+			continue
+		}
+
+		// Final non-101 response: enforce Connection: close and flush remainder.
+		rewritten := rewriteNon101Headers(c.respBuf[:hdrEnd])
+		tail := c.respBuf[hdrEnd:]
+		out := make([]byte, 0, len(rewritten)+len(tail))
+		out = append(out, rewritten...)
+		out = append(out, tail...)
+		c.respBuf = nil
+		c.respChecked = true
+		if err := writeAllConn(c.Conn, out); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	}
-	return c.Conn.Write(p)
+
+	return len(p), nil
 }
 
 // ReadFrom prevents Go's io.Copy from promoting *net.TCPConn.ReadFrom and
@@ -251,7 +373,22 @@ func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
 // pumps send a clean FIN with CloseWrite so the peer can finish what it is still
 // sending; without it they fall back to closing the whole connection, which cuts
 // a proxied exchange short.
+func (c *prefixConn) flushRespBuf() {
+	if len(c.respBuf) > 0 {
+		raw := c.respBuf
+		c.respBuf = nil
+		c.respChecked = true
+		_ = writeAllConn(c.Conn, raw)
+	}
+}
+
+func (c *prefixConn) Close() error {
+	c.flushRespBuf()
+	return c.Conn.Close()
+}
+
 func (c *prefixConn) CloseWrite() error {
+	c.flushRespBuf()
 	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}

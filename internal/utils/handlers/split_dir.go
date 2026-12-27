@@ -19,7 +19,10 @@ type SplitDirPump struct {
 	usage      *web.Usage
 	remotePort int
 	sniffer    bool
-	closeOnce  sync.Once
+
+	mu     sync.Mutex
+	app    net.Conn
+	closed bool
 }
 
 // NewSplitDirPump constructs a DirectPump that forwards app -> upLeg and
@@ -34,19 +37,29 @@ func NewSplitDirPump(upLeg, downLeg net.Conn, usage *web.Usage, remotePort int, 
 	}
 }
 
-// Close closes both half-duplex legs.
+// Close closes both half-duplex legs and the attached app socket if started.
 func (p *SplitDirPump) Close() error {
 	if p == nil {
 		return nil
 	}
-	p.closeOnce.Do(func() {
+	p.mu.Lock()
+	already := p.closed
+	p.closed = true
+	app := p.app
+	p.app = nil
+	p.mu.Unlock()
+
+	if app != nil {
+		app.Close()
+	}
+	if !already {
 		if p.upLeg != nil {
 			p.upLeg.Close()
 		}
 		if p.downLeg != nil {
 			p.downLeg.Close()
 		}
-	})
+	}
 	return nil
 }
 
@@ -61,12 +74,17 @@ func (p *SplitDirPump) RunDirect(ctx context.Context, app net.Conn) {
 		return
 	}
 
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		app.Close()
+		return
+	}
+	p.app = app
+	p.mu.Unlock()
+
 	closeAll := func() {
-		p.closeOnce.Do(func() {
-			app.Close()
-			p.upLeg.Close()
-			p.downLeg.Close()
-		})
+		_ = p.Close()
 	}
 
 	done := make(chan struct{})

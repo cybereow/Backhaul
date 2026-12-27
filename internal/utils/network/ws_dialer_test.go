@@ -435,3 +435,53 @@ func TestDialUpgradeTimeoutError_NotWrappedOnConnectRefused(t *testing.T) {
 	var upgradeErr *DialUpgradeTimeoutError
 	assert.False(t, errors.As(dialErr, &upgradeErr), "connection refused before TCP connect must not wrap in DialUpgradeTimeoutError")
 }
+
+func TestWebSocketDialer_CapturesRetryAfterOn429(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "45")
+		http.Error(w, "slow down", http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := WebSocketDialer(
+		ctx, addr, "", "/testpath", 2*time.Second, 0, true,
+		"test-token", "test-agent", config.WS, 1, 0, 0, 0, false,
+	)
+	require.Error(t, err)
+	var httpErr *DialHTTPError
+	require.ErrorAs(t, err, &httpErr)
+	assert.Equal(t, http.StatusTooManyRequests, httpErr.StatusCode)
+	assert.Equal(t, 45*time.Second, httpErr.RetryAfter)
+}
+
+func TestTcpDialer_EmptyHostDestination(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+
+	conn, err := TcpDialer(context.Background(), ":"+port, "", 2*time.Second, 0, true, 1, 0, 0, 0)
+	require.NoError(t, err)
+	conn.Close()
+
+	select {
+	case c := <-accepted:
+		c.Close()
+	case <-time.After(time.Second):
+		t.Fatal("listener never accepted empty-host dial")
+	}
+}

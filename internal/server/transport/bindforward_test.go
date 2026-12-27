@@ -356,3 +356,62 @@ func TestBindForwardDoesNotPoisonKeepAliveOnRejectedUpgrade(t *testing.T) {
 		}
 	})
 }
+
+func TestPrefixConnCloseNon101SplitKeepAliveAnd1xx(t *testing.T) {
+	cases := []struct {
+		name      string
+		parts     []string
+		wantClose bool
+	}{
+		{
+			name:      "split status and headers",
+			parts:     []string{"HTTP/1.1 404 Not Found\r\n", "Content-Length: 0\r\n\r\n"},
+			wantClose: true,
+		},
+		{
+			name:      "replaces existing keep-alive",
+			parts:     []string{"HTTP/1.1 404 Not Found\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"},
+			wantClose: true,
+		},
+		{
+			name:      "skips 103 interim and closes final 404",
+			parts:     []string{"HTTP/1.1 103 Early Hints\r\n\r\n", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"},
+			wantClose: true,
+		},
+		{
+			name:      "leaves 101 switching protocols untouched",
+			parts:     []string{"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"},
+			wantClose: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			c := &prefixConn{Conn: a, closeNon101: true}
+			go func() {
+				for _, part := range tc.parts {
+					if _, err := c.Write([]byte(part)); err != nil {
+						return
+					}
+				}
+				_ = c.Close()
+			}()
+			res, err := io.ReadAll(b)
+			_ = b.Close()
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			lastResp := res[bytes.LastIndex(res, []byte("HTTP/")):]
+			hasClose := bytes.Contains(bytes.ToLower(lastResp), []byte("connection: close"))
+			hasKeepAlive := bytes.Contains(bytes.ToLower(lastResp), []byte("connection: keep-alive"))
+			if tc.wantClose {
+				if !hasClose || hasKeepAlive {
+					t.Fatalf("final response = %q, want Connection: close and no keep-alive", lastResp)
+				}
+			} else if hasClose {
+				t.Fatalf("101 response unexpectedly rewritten: %q", lastResp)
+			}
+		})
+	}
+}

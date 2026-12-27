@@ -53,9 +53,10 @@ type SpliceStripeConfig struct {
 }
 
 type oooEntry struct {
-	data   []byte
-	bufPtr *[]byte
-	eof    bool
+	data    []byte
+	bufPtr  *[]byte
+	charged int64
+	eof     bool
 }
 
 // SpliceStripeLegSpec describes one initial leg handed to NewSpliceStripePump.
@@ -288,9 +289,6 @@ func (p *SpliceStripePump) Close() error {
 func (p *SpliceStripePump) abort() {
 	p.abortOnce.Do(func() {
 		p.aborted.Store(true)
-		if p.cancel != nil {
-			p.cancel()
-		}
 		p.rxMu.Lock()
 		p.rxAborted = true
 		p.rxCond.Broadcast()
@@ -300,12 +298,18 @@ func (p *SpliceStripePump) abort() {
 		p.readyCond.Broadcast()
 		p.readyMu.Unlock()
 
-		if p.app != nil {
-			p.app.Close()
-		}
 		p.legsMu.Lock()
+		cancel := p.cancel
+		app := p.app
 		legs := append([]*stripeLeg(nil), p.legs...)
 		p.legsMu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if app != nil {
+			app.Close()
+		}
 		for _, l := range legs {
 			if l.conn != nil {
 				l.conn.Close()
@@ -339,6 +343,12 @@ func (p *SpliceStripePump) RunDirect(ctx context.Context, app net.Conn) {
 		return
 	}
 	p.legsMu.Lock()
+	if p.aborted.Load() {
+		p.legsMu.Unlock()
+		app.Close()
+		close(p.done)
+		return
+	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	p.app = app
 	p.appReadTCP = unwrapTCPConn(app)
@@ -636,13 +646,29 @@ func (p *SpliceStripePump) runAppReader() {
 				return
 			}
 		} else {
-			l.heldByReader.Store(false)
 			p.inFlightSend.Add(-1)
 			p.readyMu.Lock()
 			p.readyCond.Signal()
 			p.readyMu.Unlock()
 			if bufPtr != nil {
 				stripeBufPool.Put(bufPtr)
+			}
+			if errors.Is(err, io.EOF) {
+				// Reuse the leg we already popped from p.ready so a single-leg
+				// pump never deadlocks waiting for a second ready leg.
+				select {
+				case l.jobCh <- stripeJob{seq: nextSeq, eof: true}:
+					l.heldByReader.Store(false)
+				case <-p.ctx.Done():
+					l.heldByReader.Store(false)
+				}
+				close(p.sendDone)
+				return
+			}
+			l.heldByReader.Store(false)
+			if err == nil {
+				p.pushReady(l)
+				continue
 			}
 		}
 
@@ -974,14 +1000,20 @@ func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
 func (p *SpliceStripePump) drainOOOChunk(l *stripeLeg, flags byte, seq uint64, length uint32) bool {
 	var data []byte
 	var bufPtr *[]byte
+	charged := int64(length)
 	if flags == stripeFlagData && length > 0 {
 		bp := stripeBufPool.Get().(*[]byte)
-		if int(length) <= len(*bp) {
+		// Only retain a full pooled slab in p.ooo when the chunk uses at least
+		// half of it; small out-of-order chunks get an exact-sized slice so a
+		// peer cannot pin tens of MiB of backing slabs for a few bytes charged.
+		if int(length) <= len(*bp) && int(length) >= len(*bp)/2 {
 			bufPtr = bp
 			data = (*bp)[:length]
+			charged = int64(cap(data))
 		} else {
 			stripeBufPool.Put(bp)
 			data = make([]byte, length)
+			charged = int64(len(data))
 		}
 		if _, err := io.ReadFull(l.conn, data); err != nil {
 			if bufPtr != nil {
@@ -1013,10 +1045,22 @@ func (p *SpliceStripePump) drainOOOChunk(l *stripeLeg, flags byte, seq uint64, l
 		p.rxMu.Unlock()
 		return false
 	}
+	if _, dup := p.ooo[seq]; dup {
+		if bufPtr != nil {
+			stripeBufPool.Put(bufPtr)
+		}
+		p.oooBytes -= int64(length)
+		p.rxCond.Broadcast()
+		p.rxMu.Unlock()
+		p.abort()
+		return false
+	}
+	p.oooBytes += charged - int64(length)
 	p.ooo[seq] = oooEntry{
-		data:   data,
-		bufPtr: bufPtr,
-		eof:    flags == stripeFlagEOF,
+		data:    data,
+		bufPtr:  bufPtr,
+		charged: charged,
+		eof:     flags == stripeFlagEOF,
 	}
 	if !p.delivering {
 		if _, ready := p.ooo[p.nextDeliverSeq]; ready {
@@ -1039,7 +1083,7 @@ func (p *SpliceStripePump) flushOOOLocked() {
 			return
 		}
 		delete(p.ooo, p.nextDeliverSeq)
-		p.oooBytes -= int64(len(entry.data))
+		p.oooBytes -= entry.charged
 		p.rxMu.Unlock()
 		if entry.eof {
 			closeWrite(p.app)

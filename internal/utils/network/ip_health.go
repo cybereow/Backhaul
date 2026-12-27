@@ -134,6 +134,41 @@ func (t *ipHealthTracker) orderIPsForDir(ips []net.IPAddr, dir DialDirection, no
 	return []net.IPAddr{cooled[0].ip}
 }
 
+const (
+	ipHealthMaxEntries = 1024
+	// Evict inactive entries once EWMA decay (0.5^15 < 3e-5) has effectively
+	// zeroed out historical signal and any cooldown has elapsed.
+	ipHealthStaleTTL = time.Duration(tcpHealthLossHalfLife*15) * time.Second
+)
+
+func (t *ipHealthTracker) pruneLocked(now time.Time) {
+	if len(t.entries) < ipHealthMaxEntries/2 {
+		return
+	}
+	for k, e := range t.entries {
+		if !e.cooldownUntil.IsZero() && now.Before(e.cooldownUntil) {
+			continue
+		}
+		if !e.lastSample.IsZero() && now.Sub(e.lastSample) > ipHealthStaleTTL {
+			delete(t.entries, k)
+		}
+	}
+	for len(t.entries) > ipHealthMaxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, e := range t.entries {
+			if oldestKey == "" || e.lastSample.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.lastSample
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(t.entries, oldestKey)
+	}
+}
+
 func (t *ipHealthTracker) recordFailure(ip string, baseCooldown time.Duration, now time.Time) {
 	base := baseCooldown
 	if base < time.Second {
@@ -141,6 +176,7 @@ func (t *ipHealthTracker) recordFailure(ip string, baseCooldown time.Duration, n
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.pruneLocked(now)
 	e := t.entries[ip]
 	if e == nil {
 		e = &ipHealthEntry{}
@@ -220,6 +256,7 @@ func (t *ipHealthTracker) recordTCPPathDir(ip string, p TCPPath, dir DialDirecti
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.pruneLocked(now)
 	e := t.entries[ip]
 	if e == nil {
 		e = &ipHealthEntry{}

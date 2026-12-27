@@ -39,11 +39,14 @@ type ringChunk struct {
 }
 
 type replayRing struct {
-	mu     sync.Mutex
-	chunks []ringChunk // oldest first
-	size   int         // retained bytes
-	base   uint64      // flow offset of the first retained byte
-	limit  int
+	mu            sync.Mutex
+	chunks        []ringChunk // oldest first
+	size          int         // retained bytes
+	base          uint64      // flow offset of the first retained byte
+	limit         int
+	discarded     bool
+	pinned        *[]byte // owned chunk currently being read by the upload writer
+	pinnedDropped bool    // pinned chunk was dropped by discard/ackTo; return on unpin
 
 	space chan struct{} // signalled (capacity 1) when an ACK freed room
 
@@ -84,9 +87,14 @@ func (r *replayRing) setLimit(n int) {
 // will never be used again must not, its share of the budget is being released.)
 func (r *replayRing) discard() {
 	r.mu.Lock()
+	r.discarded = true
 	replayHeld.Add(-int64(r.size))
 	r.base += uint64(r.size)
 	for _, c := range r.chunks {
+		if c.bp == r.pinned {
+			r.pinnedDropped = true
+			continue
+		}
 		copyBufferPool.Put(c.bp)
 	}
 	r.chunks, r.size = nil, 0
@@ -159,6 +167,9 @@ func (r *replayRing) waitFree(ctx context.Context, abort <-chan struct{}, wake <
 func (r *replayRing) append(p []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.discarded {
+		return
+	}
 	for len(p) > 0 {
 		if n := len(r.chunks); n == 0 || r.chunks[n-1].e == copyBufferSize {
 			r.chunks = append(r.chunks, ringChunk{bp: copyBufferPool.Get().(*[]byte)})
@@ -178,10 +189,58 @@ func (r *replayRing) append(p []byte) {
 // peer cannot acknowledge what has not been). n must be at least ringOwnMin.
 func (r *replayRing) appendOwned(bp *[]byte, n int) {
 	r.mu.Lock()
+	if r.discarded {
+		r.mu.Unlock()
+		copyBufferPool.Put(bp)
+		return
+	}
 	r.chunks = append(r.chunks, ringChunk{bp: bp, e: n})
 	r.size += n
 	r.mu.Unlock()
 	replayHeld.Add(int64(n))
+}
+
+// appendOwnedPinned is like appendOwned, but pins bp so a concurrent discard()
+// (such as a reverse-direction hcRawSwitch) cannot return bp to copyBufferPool
+// while the upload goroutine is still reading from it during writeFull.
+// Returns true if the ring took ownership (caller must call unpin(bp) after
+// writing finishes); returns false if the ring was already discarded (caller
+// retains ownership of bp).
+func (r *replayRing) appendOwnedPinned(bp *[]byte, n int) bool {
+	r.mu.Lock()
+	if r.discarded {
+		r.mu.Unlock()
+		return false
+	}
+	r.chunks = append(r.chunks, ringChunk{bp: bp, e: n})
+	r.size += n
+	r.pinned = bp
+	r.pinnedDropped = false
+	r.mu.Unlock()
+	replayHeld.Add(int64(n))
+	return true
+}
+
+// unpin releases the writer's pin on bp after writeFull completes. If discard
+// or ackTo already dropped bp from the ring while it was pinned, bp is safely
+// returned to copyBufferPool now.
+func (r *replayRing) unpin(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	r.mu.Lock()
+	var put bool
+	if r.pinned == bp {
+		r.pinned = nil
+		if r.pinnedDropped {
+			r.pinnedDropped = false
+			put = true
+		}
+	}
+	r.mu.Unlock()
+	if put {
+		copyBufferPool.Put(bp)
+	}
 }
 
 // ackTo drops every byte before flow offset off. An offset outside what is
@@ -201,7 +260,11 @@ func (r *replayRing) ackTo(off uint64) {
 		c := &r.chunks[0]
 		if avail := c.e - c.s; left >= avail {
 			left -= avail
-			copyBufferPool.Put(c.bp)
+			if c.bp == r.pinned {
+				r.pinnedDropped = true
+			} else {
+				copyBufferPool.Put(c.bp)
+			}
 			r.chunks[0] = ringChunk{}
 			r.chunks = r.chunks[1:]
 		} else {

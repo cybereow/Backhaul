@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,4 +201,60 @@ func TestWSRawHalfClosePreservesFullReply(t *testing.T) {
 			require.GreaterOrEqual(t, srv.moves.Load(), int64(1), "expected half-closed flow to promote cleanly")
 		})
 	}
+}
+
+// TestWSRawSpliceStripeSurvivesAgeLimitE2E reproduces the sustained bulk flow
+// failure across a CDN/proxy age limit with raw_stripe=4 and raw_split_dir=true.
+// Coordinated bidirectional retirement and deadline-driven cohort rotation must
+// keep both directions intact with bounded active stripe legs and zero cuts.
+func TestWSRawSpliceStripeSurvivesAgeLimitE2E(t *testing.T) {
+	const proxyAge = 10 * time.Second
+	maxConnAge, _ := RotationPlan(proxyAge)
+	const size = 20 << 20
+	const rate = 1 << 20
+
+	var proxy *ageProxy
+	dest := newLongFlowDest(size, rate)
+	addr, srv, _ := startWsE2EOpts(t, dest.handle, e2eOpts{
+		raw:               true,
+		pool:              16,
+		maxAge:            maxConnAge,
+		serverRawStripe:   4,
+		clientRawStripe:   4,
+		serverRawSplitDir: true,
+		clientRawSplitDir: true,
+		via: func(target string) string {
+			proxy = newAgeProxy(t, target, proxyAge)
+			return proxy.Addr()
+		},
+	})
+
+	var maxLegs atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				cur := srv.activeStripeLegs.Load()
+				for {
+					prev := maxLegs.Load()
+					if cur <= prev || maxLegs.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+			}
+		}
+	}()
+
+	err := runLongFlow(addr, 5, dest)
+	close(done)
+	require.NoError(t, err)
+	require.NoError(t, dest.checkUpload(5))
+	require.Equal(t, int64(0), proxy.cuts.Load(), "age proxy must not cut any retiring stripe leg")
+	require.GreaterOrEqual(t, srv.moves.Load(), int64(1), "expected flow to promote to splice stripe")
+	require.LessOrEqual(t, maxLegs.Load(), int32(12), "activeStripeLegs must stay bounded by 3*raw_stripe during rotation")
 }

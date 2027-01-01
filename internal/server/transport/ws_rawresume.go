@@ -530,6 +530,27 @@ func (s *WsTransport) tryReserveExtraStripeLeg(rawStripe int) bool {
 	}
 }
 
+func (s *WsTransport) tryReserveReplacementStripeLeg(rawStripe int) bool {
+	if rawStripe < 2 {
+		return false
+	}
+	// Allow bounded make-before-break overlap up to one full extra cohort while
+	// retiring legs drain cleanly before close.
+	maxTotalLegs := int32(rawStripe * 3)
+	if maxTotalLegs > 30 {
+		maxTotalLegs = 30
+	}
+	for {
+		used := s.activeStripeLegs.Load()
+		if used >= maxTotalLegs {
+			return false
+		}
+		if s.activeStripeLegs.CompareAndSwap(used, used+1) {
+			return true
+		}
+	}
+}
+
 func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 	if !f.sw.Swappable() {
 		return
@@ -610,7 +631,13 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			reserved--
 			releaseSlot := f.ownStripeLegSlot(&s.activeStripeLegs, true)
 			connRef := claimed[i].tc.conn
+			if f.entry != nil {
+				f.entry.addExtra(raw)
+			}
 			leg := handlers.NewDetachedRawConn(raw, left, func() {
+				if f.entry != nil {
+					f.entry.removeExtra(raw)
+				}
 				releaseSlot()
 				g.release(connRef)
 			})
@@ -657,19 +684,38 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 
 		upBaseline, _ := f.sw.BaselineRates()
 		claimExtraLeg := func(rctx context.Context, preReserved bool) (net.Conn, time.Time, bool, error) {
+			reservedHere := false
+			if !preReserved {
+				if !s.tryReserveReplacementStripeLeg(s.config.RawStripe) {
+					return nil, time.Time{}, false, errNoTunnel
+				}
+				reservedHere = true
+			}
 			tc, err := s.claimRawTunnelWithGen(rctx, g, 2*time.Second)
 			if err != nil {
+				if reservedHere {
+					s.activeStripeLegs.Add(-1)
+				}
 				return nil, time.Time{}, false, err
 			}
 			msg := fmt.Sprintf("%s%s|%d|%d", handlers.RawFlowReplayAttachPrefix, formatRawFlowID(f.id), utils.AttachSpliceAddLeg, 0)
 			if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
 				tc.conn.Close()
 				g.release(tc.conn)
+				if reservedHere {
+					s.activeStripeLegs.Add(-1)
+				}
 				return nil, time.Time{}, false, err
 			}
 			left, raw := tc.conn.Detach()
-			releaseSlot := f.ownStripeLegSlot(&s.activeStripeLegs, preReserved)
+			releaseSlot := f.ownStripeLegSlot(&s.activeStripeLegs, preReserved || reservedHere)
+			if f.entry != nil {
+				f.entry.addExtra(raw)
+			}
 			leg := handlers.NewDetachedRawConn(raw, left, func() {
+				if f.entry != nil {
+					f.entry.removeExtra(raw)
+				}
 				releaseSlot()
 				g.release(tc.conn)
 			})
@@ -734,6 +780,9 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 		} else {
 			extra := reserved
 			reserved = 0
+			if f.entry != nil {
+				f.entry.setTunnel(nil)
+			}
 			s.moves.Add(1)
 			s.logger.Infof("raw flow %016x promoted to %d-leg zero-copy splice stripe", f.id, len(claimed))
 			if extra > 0 && createdPump != nil {
@@ -831,9 +880,25 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			return
 		}
 		leftUp, rawUp := tcUp.conn.Detach()
-		upLeg := handlers.NewDetachedRawConn(rawUp, leftUp, func() { g.release(tcUp.conn) })
+		if f.entry != nil {
+			f.entry.addExtra(rawUp)
+		}
+		upLeg := handlers.NewDetachedRawConn(rawUp, leftUp, func() {
+			if f.entry != nil {
+				f.entry.removeExtra(rawUp)
+			}
+			g.release(tcUp.conn)
+		})
 		leftDown, rawDown := tcDown.conn.Detach()
-		downLeg := handlers.NewDetachedRawConn(rawDown, leftDown, func() { g.release(tcDown.conn) })
+		if f.entry != nil {
+			f.entry.addExtra(rawDown)
+		}
+		downLeg := handlers.NewDetachedRawConn(rawDown, leftDown, func() {
+			if f.entry != nil {
+				f.entry.removeExtra(rawDown)
+			}
+			g.release(tcDown.conn)
+		})
 
 		var okUp, okDown bool
 		var vwg sync.WaitGroup
@@ -873,6 +938,9 @@ func (s *WsTransport) promoteRawBulk(ctx context.Context, f *rawResumableFlow) {
 			downLeg.Close()
 			f.sw.ClearBulkTrigger()
 		} else {
+			if f.entry != nil {
+				f.entry.setTunnel(nil)
+			}
 			s.moves.Add(1)
 			s.logger.Infof("raw flow %016x promoted to split-direction zero-copy legs", f.id)
 		}

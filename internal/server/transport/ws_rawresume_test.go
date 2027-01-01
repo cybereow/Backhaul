@@ -1,13 +1,18 @@
 package transport
 
 import (
+	"context"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gobwas/ws"
 	"github.com/musix/backhaul/config"
 	"github.com/musix/backhaul/internal/utils/handlers"
+	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/sirupsen/logrus"
 )
 
 func TestReserveStripeLegsAtomicCapAndHeadroom(t *testing.T) {
@@ -213,4 +218,66 @@ func TestNegotiateRaw3CapabilityMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEvictNonRawIdleTunnelsRequeuesBusy(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	conn := network.NewWebSocketConn(a, ws.StateServerSide, nil)
+	s := &WsTransport{
+		tunnelChannel: make(chan TunnelChannel, 4),
+		logger:        logrus.New(),
+	}
+	tc := TunnelChannel{
+		conn:    conn,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   false,
+		born:    time.Now(),
+	}
+	tc.mu.Lock()
+	s.tunnelChannel <- tc
+
+	if evicted := s.evictNonRawIdleTunnels(nil); evicted != 0 {
+		t.Fatalf("evicted = %d, want 0 for busy locked tunnel", evicted)
+	}
+	if got := len(s.tunnelChannel); got != 1 {
+		t.Fatalf("len(tunnelChannel) = %d, want 1 (busy tunnel must be requeued)", got)
+	}
+	tc.mu.Unlock()
+}
+
+func TestSpeedtestPartialClaimReleasesLockedTunnel(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	conn := network.NewWebSocketConn(a, ws.StateServerSide, nil)
+	s := &WsTransport{
+		ctx:            context.Background(),
+		tunnelChannel:  make(chan TunnelChannel, 4),
+		reqNewConnChan: make(chan struct{}, 4),
+		logger:         logrus.New(),
+	}
+	tc := TunnelChannel{
+		conn:    conn,
+		ping:    make(chan struct{}),
+		mu:      &sync.Mutex{},
+		retired: new(atomic.Bool),
+		rawOK:   true,
+		born:    time.Now(),
+	}
+	s.tunnelChannel <- tc
+
+	_, _, _, err := s.runWsSpeedtestPhase("down", 1, 2, time.Second)
+	if err == nil {
+		t.Fatal("expected error when only 1 idle tunnel is available for 2 streams")
+	}
+	if !tc.retired.Load() {
+		t.Fatal("claimed tunnel was not marked retired on partial acquisition failure")
+	}
+	if !tc.mu.TryLock() {
+		t.Fatal("claimed tunnel mutex remained locked after partial acquisition failure")
+	}
+	tc.mu.Unlock()
 }

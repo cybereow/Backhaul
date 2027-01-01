@@ -1141,3 +1141,183 @@ func TestSplitDirPumpCloseUnblocksRunDirectAfterPeerHalfClose(t *testing.T) {
 		t.Fatal("SplitDirPump.RunDirect remained blocked after Close and cancel")
 	}
 }
+
+func TestSpliceStripeCoordinatedBidirectionalRetire(t *testing.T) {
+	appA, userA := stripeTCPPair(t)
+	appB, userB := stripeTCPPair(t)
+	defer userA.Close()
+	defer userB.Close()
+
+	const nLegs = 4
+	legsA := make([]SpliceStripeLegSpec, nLegs)
+	legsB := make([]SpliceStripeLegSpec, nLegs)
+	for i := 0; i < nLegs; i++ {
+		a, b := stripeTCPPair(t)
+		legsA[i] = SpliceStripeLegSpec{Conn: a, Born: time.Now(), Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: b, Born: time.Now(), Dir: network.DirAny}
+	}
+	replA, replB := stripeTCPPair(t)
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{}, legsA)
+	pB := NewSpliceStripePump(SpliceStripeConfig{}, legsB)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pA.RunDirect(ctx, appA)
+	go pB.RunDirect(ctx, appB)
+
+	if err := pA.AddLeg(replA, time.Now(), network.DirAny); err != nil {
+		t.Fatalf("pA.AddLeg: %v", err)
+	}
+	if err := pB.AddLeg(replB, time.Now(), network.DirAny); err != nil {
+		t.Fatalf("pB.AddLeg: %v", err)
+	}
+
+	oldLegA := pA.legs[0]
+	oldLegB := pB.legs[0]
+	if !pA.RetireLeg(oldLegA.id) {
+		t.Fatal("RetireLeg returned false")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if oldLegA.sendRetired.Load() && oldLegA.recvRetired.Load() &&
+			oldLegB.sendRetired.Load() && oldLegB.recvRetired.Load() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !oldLegA.sendRetired.Load() || !oldLegA.recvRetired.Load() ||
+		!oldLegB.sendRetired.Load() || !oldLegB.recvRetired.Load() {
+		t.Fatalf("asymmetric retire: A=(send=%v,recv=%v) B=(send=%v,recv=%v)",
+			oldLegA.sendRetired.Load(), oldLegA.recvRetired.Load(),
+			oldLegB.sendRetired.Load(), oldLegB.recvRetired.Load())
+	}
+	if pA.aborted.Load() || pB.aborted.Load() {
+		t.Fatalf("pump aborted during coordinated retire: A=%v B=%v", pA.aborted.Load(), pB.aborted.Load())
+	}
+	if got := pB.sendCount.Load(); got != nLegs {
+		t.Fatalf("pB.sendCount = %d, want %d after retiring old leg", got, nLegs)
+	}
+
+	// Verify both directions still carry bytes cleanly after the retired socket closed.
+	payloadAB := bytes.Repeat([]byte("A"), 64<<10)
+	payloadBA := bytes.Repeat([]byte("B"), 64<<10)
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := userA.Write(payloadAB)
+		errCh <- err
+	}()
+	go func() {
+		_, err := userB.Write(payloadBA)
+		errCh <- err
+	}()
+	gotB := make([]byte, len(payloadAB))
+	gotA := make([]byte, len(payloadBA))
+	_ = userB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(userB, gotB); err != nil || !bytes.Equal(gotB, payloadAB) {
+		t.Fatalf("A->B transfer after retire failed: err=%v match=%v", err, bytes.Equal(gotB, payloadAB))
+	}
+	_ = userA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(userA, gotA); err != nil || !bytes.Equal(gotA, payloadBA) {
+		t.Fatalf("B->A transfer after retire failed: err=%v match=%v", err, bytes.Equal(gotA, payloadBA))
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("writer error: %v", err)
+		}
+	}
+	cancel()
+	<-pA.done
+	<-pB.done
+}
+
+func TestSpliceStripeCohortAgeRotation(t *testing.T) {
+	appA, userA := stripeTCPPair(t)
+	appB, userB := stripeTCPPair(t)
+	defer userA.Close()
+	defer userB.Close()
+
+	const nLegs = 4
+	oldBorn := time.Now().Add(-10 * time.Second)
+	legsA := make([]SpliceStripeLegSpec, nLegs)
+	legsB := make([]SpliceStripeLegSpec, nLegs)
+	for i := 0; i < nLegs; i++ {
+		a, b := stripeTCPPair(t)
+		legsA[i] = SpliceStripeLegSpec{Conn: a, Born: oldBorn, Dir: network.DirAny}
+		legsB[i] = SpliceStripeLegSpec{Conn: b, Born: oldBorn, Dir: network.DirAny}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var pB *SpliceStripePump
+	var reqCount atomic.Int32
+	pA := NewSpliceStripePump(SpliceStripeConfig{
+		MaxConnAge:      10 * time.Second,
+		MonitorInterval: 100 * time.Millisecond,
+		RequestLeg: func(rctx context.Context, dir network.DialDirection) (net.Conn, time.Time, error) {
+			reqCount.Add(1)
+			a, b := stripeTCPPair(t)
+			if err := pB.AddLeg(b, time.Now(), dir); err != nil {
+				a.Close()
+				return nil, time.Time{}, err
+			}
+			return a, time.Now(), nil
+		},
+	}, legsA)
+	pB = NewSpliceStripePump(SpliceStripeConfig{}, legsB)
+
+	go pA.RunDirect(ctx, appA)
+	go pB.RunDirect(ctx, appB)
+
+	// Record the initial 4 legs and ensure ALL 4 retire promptly together
+	// (no 15s serialized cooldown) during active traffic.
+	pA.legsMu.Lock()
+	initial := append([]*stripeLeg(nil), pA.legs...)
+	pA.legsMu.Unlock()
+
+	go func() {
+		_, _ = io.Copy(io.Discard, userB)
+	}()
+	go func() {
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		buf := bytes.Repeat([]byte("c"), 1024)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				_, _ = userA.Write(buf)
+			}
+		}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		allRetired := true
+		for _, l := range initial {
+			if !l.sendRetired.Load() || !l.recvRetired.Load() {
+				allRetired = false
+				break
+			}
+		}
+		if allRetired {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i, l := range initial {
+		if !l.sendRetired.Load() || !l.recvRetired.Load() {
+			t.Fatalf("leg %d did not retire promptly with cohort (send=%v recv=%v, reqs=%d)",
+				i, l.sendRetired.Load(), l.recvRetired.Load(), reqCount.Load())
+		}
+	}
+	if pA.aborted.Load() || pB.aborted.Load() {
+		t.Fatalf("pump aborted during cohort rotation: A=%v B=%v", pA.aborted.Load(), pB.aborted.Load())
+	}
+	cancel()
+	<-pA.done
+	<-pB.done
+}

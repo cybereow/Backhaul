@@ -484,12 +484,63 @@ type flowSocketEntry struct {
 	mu     sync.Mutex
 	tunnel net.Conn
 	user   net.Conn
+	extra  map[net.Conn]struct{}
 }
 
 func (e *flowSocketEntry) setTunnel(c net.Conn) {
 	e.mu.Lock()
 	e.tunnel = c
 	e.mu.Unlock()
+}
+
+func (e *flowSocketEntry) addExtra(c net.Conn) {
+	if e == nil || c == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.extra == nil {
+		e.extra = make(map[net.Conn]struct{})
+	}
+	e.extra[c] = struct{}{}
+	e.mu.Unlock()
+}
+
+func (e *flowSocketEntry) removeExtra(c net.Conn) {
+	if e == nil || c == nil {
+		return
+	}
+	e.mu.Lock()
+	delete(e.extra, c)
+	e.mu.Unlock()
+}
+
+func (e *flowSocketEntry) allConns() []net.Conn {
+	e.mu.Lock()
+	out := make([]net.Conn, 0, 2+len(e.extra))
+	if e.tunnel != nil {
+		out = append(out, e.tunnel)
+	}
+	if e.user != nil {
+		out = append(out, e.user)
+	}
+	for c := range e.extra {
+		out = append(out, c)
+	}
+	e.mu.Unlock()
+	return out
+}
+
+func (e *flowSocketEntry) socketCount() int {
+	e.mu.Lock()
+	n := len(e.extra)
+	if e.tunnel != nil {
+		n++
+	}
+	if e.user != nil {
+		n++
+	}
+	e.mu.Unlock()
+	return n
 }
 
 func (e *flowSocketEntry) conns() (net.Conn, net.Conn) {
@@ -532,7 +583,14 @@ func (s *WsTransport) computeSocketBudget(forceRefresh bool) (rcvClamp, sendLowa
 		bulk := max(int(s.bulkFlows.Load()), int((handlers.ActiveNativeSpliceSlots()+1)/2))
 		liveSockets = max(2, (bulk+1)*2)
 	} else {
-		liveSockets = max(2, int(atomic.LoadInt32(&s.activeFlows))*2)
+		total := 0
+		s.flowSockets.Range(func(k, _ any) bool {
+			if entry, ok := k.(*flowSocketEntry); ok && entry != nil {
+				total += entry.socketCount()
+			}
+			return true
+		})
+		liveSockets = max(2, max(total, int(atomic.LoadInt32(&s.activeFlows))*2))
 	}
 	rcvClamp, sendLowat = socketMemoryBudget(s.memLimit, used, liveSockets)
 	return rcvClamp, sendLowat, used
@@ -566,9 +624,9 @@ func (s *WsTransport) reclampAllFlowSockets(rcvClamp, sendLowat int, used int64)
 		if !ok || entry == nil {
 			return true
 		}
-		t, u := entry.conns()
-		s.clampContainerConn(t, rcvClamp, sendLowat, used)
-		s.clampContainerConn(u, rcvClamp, sendLowat, used)
+		for _, c := range entry.allConns() {
+			s.clampContainerConn(c, rcvClamp, sendLowat, used)
+		}
 		return true
 	})
 }
@@ -1528,6 +1586,8 @@ func (s *WsTransport) evictNonRawIdleTunnels(g *wsGeneration) int {
 						g.release(tc.conn)
 					}
 					evicted++
+				} else {
+					s.requeueOrClose(g, tc)
 				}
 				continue
 			}

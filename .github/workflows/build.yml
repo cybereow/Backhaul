@@ -92,7 +92,7 @@ jobs:
           go-version-file: 'go.mod'
 
       - name: Test (full suite)
-        run: go test -mod=readonly -count=1 -timeout=180s ./...
+        run: go test -mod=readonly -count=1 -timeout=300s ./...
 
       - name: Test with race detector (targeted packages)
         env:

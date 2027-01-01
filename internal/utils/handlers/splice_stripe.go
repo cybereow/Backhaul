@@ -487,17 +487,13 @@ func (p *SpliceStripePump) runAppReader() {
 				return nil, 0, false
 			}
 
-			// Retire any marked leg while at least one sibling send leg remains.
+			// Skip legs already retired or marked for retirement while at least one sibling remains.
 			kept := p.ready[:0]
 			for _, l := range p.ready {
 				if l == nil || l.sendRetired.Load() {
 					continue
 				}
 				if l.retireReq.Load() && p.sendCount.Load() > 1 {
-					select {
-					case l.jobCh <- stripeJob{retire: true}:
-					default:
-					}
 					continue
 				}
 				kept = append(kept, l)
@@ -775,16 +771,32 @@ func (p *SpliceStripePump) runAppReader() {
 	}
 }
 
-func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg, requireSibling bool) bool {
+// tryCommitSendRetire atomically checks (under p.readyMu) that l is neither
+// held by runAppReader nor has an undrained job, removes it from p.ready, and
+// transitions it to sendRetired while keeping sendCount >= 1 when requireSibling
+// is true. Because popReady also sets heldByReader and checks sendRetired under
+// p.readyMu, runAppReader can never enqueue a chunk onto a retired leg.
+func (p *SpliceStripePump) tryCommitSendRetire(l *stripeLeg, requireSibling bool) bool {
+	p.readyMu.Lock()
+	if l.sendRetired.Load() {
+		p.readyMu.Unlock()
+		return true
+	}
+	if requireSibling && (l.heldByReader.Load() || len(l.jobCh) > 0) {
+		p.readyMu.Unlock()
+		return false
+	}
 	if requireSibling {
 		for {
 			cur := p.sendCount.Load()
 			if cur <= 1 {
+				p.readyMu.Unlock()
 				return false
 			}
 			if p.sendCount.CompareAndSwap(cur, cur-1) {
 				if !l.sendRetired.CompareAndSwap(false, true) {
 					p.sendCount.Add(1)
+					p.readyMu.Unlock()
 					return true
 				}
 				break
@@ -792,16 +804,31 @@ func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg, requireSibling bool) bo
 		}
 	} else {
 		if !l.sendRetired.CompareAndSwap(false, true) {
+			p.readyMu.Unlock()
 			return true
 		}
 		p.sendCount.Add(-1)
 	}
+	kept := p.ready[:0]
+	for _, r := range p.ready {
+		if r == nil || r == l || r.sendRetired.Load() {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	p.ready = kept
+	p.readyCond.Broadcast()
+	p.readyMu.Unlock()
+	return true
+}
+
+func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg, requireSibling bool) bool {
+	if !p.tryCommitSendRetire(l, requireSibling) {
+		return false
+	}
 	if p.cfg.OnLegRetired != nil {
 		p.cfg.OnLegRetired()
 	}
-	p.readyMu.Lock()
-	p.readyCond.Broadcast()
-	p.readyMu.Unlock()
 	var hdr [stripeHdrLen]byte
 	hdr[0] = stripeFlagRetire
 	_ = writeFullRaw(l.conn, hdr[:])

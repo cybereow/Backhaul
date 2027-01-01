@@ -141,9 +141,14 @@ func (s *WsTransport) runWsSpeedtestPhase(dirStr string, seconds, streams int, d
 		tc, err := s.takeRawSpeedtestTunnel(5 * time.Second)
 		if err != nil {
 			for _, held := range tunnels {
-				if s.closeIdleTunnel(&held) && s.gen != nil {
+				if held.retired != nil {
+					held.retired.Store(true)
+				}
+				held.conn.Close()
+				if s.gen != nil {
 					s.gen.release(held.conn)
 				}
+				held.mu.Unlock()
 			}
 			return 0, 0, nil, err
 		}

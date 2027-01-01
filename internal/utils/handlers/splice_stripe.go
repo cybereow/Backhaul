@@ -84,6 +84,8 @@ type stripeLeg struct {
 	pipe           *splicePipe
 	jobCh          chan stripeJob
 	ctrlCh         chan uint64
+	retireCh       chan struct{}
+	retireOnce     sync.Once
 	retireReq      atomic.Bool
 	heldByReader   atomic.Bool
 	sendRetired    atomic.Bool
@@ -129,9 +131,11 @@ type SpliceStripePump struct {
 	inFlightSend    atomic.Int32
 	activeSendLimit atomic.Int32
 
-	app        net.Conn
-	appReadTCP *net.TCPConn
-	appWrtTCP  *net.TCPConn
+	app          net.Conn
+	appReadTCP   *net.TCPConn
+	appWrtTCP    *net.TCPConn
+	readerMu     sync.Mutex
+	readerKicked atomic.Bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -199,6 +203,7 @@ func (p *SpliceStripePump) registerLeg(conn net.Conn, born time.Time, dir networ
 		born:     born,
 		jobCh:    make(chan stripeJob, 1),
 		ctrlCh:   make(chan uint64, 2),
+		retireCh: make(chan struct{}),
 	}
 	p.legs = append(p.legs, l)
 	shouldStart := startLoops && p.started
@@ -234,22 +239,71 @@ func (p *SpliceStripePump) AddLeg(conn net.Conn, born time.Time, dir network.Dia
 	newLeg := p.registerLeg(conn, born, dir, true)
 	// If this side requested a replacement for a degraded send leg, retire the
 	// oldest pending leg now that the fresh leg is registered and starting.
-	var retired bool
+	// Also wake any other legs waiting for a sibling so they can finish a
+	// coordinated bidirectional retirement.
+	var toWake []*stripeLeg
 	p.legsMu.Lock()
 	for _, existing := range p.legs {
-		if existing != newLeg && existing.pendingReplace.CompareAndSwap(true, false) && !existing.sendRetired.Load() {
-			existing.retireReq.Store(true)
-			retired = true
+		if existing == newLeg || existing.sendRetired.Load() {
+			continue
+		}
+		if existing.pendingReplace.CompareAndSwap(true, false) {
+			toWake = append(toWake, existing)
 			break
 		}
 	}
+	for _, existing := range p.legs {
+		if existing != newLeg && !existing.sendRetired.Load() && existing.retireReq.Load() {
+			toWake = append(toWake, existing)
+		}
+	}
 	p.legsMu.Unlock()
-	if retired {
+	for _, existing := range toWake {
+		p.requestRetire(existing)
+	}
+	if len(toWake) > 0 {
 		p.readyMu.Lock()
 		p.readyCond.Signal()
 		p.readyMu.Unlock()
 	}
 	return nil
+}
+
+// requestRetire marks l for coordinated retirement, wakes its send worker even
+// when idle, and removes it from the ready pool so no new chunks are assigned.
+func (p *SpliceStripePump) requestRetire(l *stripeLeg) {
+	if l == nil {
+		return
+	}
+	l.retireReq.Store(true)
+	l.retireOnce.Do(func() {
+		if l.retireCh != nil {
+			close(l.retireCh)
+		}
+	})
+	p.readyMu.Lock()
+	kept := p.ready[:0]
+	for _, r := range p.ready {
+		if r == nil || r == l || r.sendRetired.Load() || r.retireReq.Load() {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	p.ready = kept
+	p.readyCond.Broadcast()
+	p.readyMu.Unlock()
+
+	// Wake runAppReader if it is blocked reading an idle app socket while
+	// holding this retiring leg, so one-way bulk flows still complete
+	// bidirectional retirement before a CDN/proxy age cutoff.
+	if l.heldByReader.Load() {
+		p.readerMu.Lock()
+		if p.app != nil {
+			p.readerKicked.Store(true)
+			_ = p.app.SetReadDeadline(time.Now())
+		}
+		p.readerMu.Unlock()
+	}
 }
 
 // RetireLeg requests a graceful retirement of leg id (used by tests and monitor).
@@ -258,7 +312,7 @@ func (p *SpliceStripePump) RetireLeg(id uint64) bool {
 	defer p.legsMu.Unlock()
 	for _, l := range p.legs {
 		if l.id == id && !l.sendRetired.Load() {
-			l.retireReq.Store(true)
+			p.requestRetire(l)
 			return true
 		}
 	}
@@ -400,8 +454,10 @@ func (p *SpliceStripePump) RunDirect(ctx context.Context, app net.Conn) {
 
 func (p *SpliceStripePump) pushReady(l *stripeLeg) {
 	p.readyMu.Lock()
-	p.ready = append(p.ready, l)
-	p.readyCond.Signal()
+	if !l.retireReq.Load() && !l.sendRetired.Load() {
+		p.ready = append(p.ready, l)
+		p.readyCond.Signal()
+	}
 	p.readyMu.Unlock()
 }
 
@@ -431,17 +487,13 @@ func (p *SpliceStripePump) runAppReader() {
 				return nil, 0, false
 			}
 
-			// Retire any marked leg while at least one sibling send leg remains.
+			// Skip legs already retired or marked for retirement while at least one sibling remains.
 			kept := p.ready[:0]
 			for _, l := range p.ready {
 				if l == nil || l.sendRetired.Load() {
 					continue
 				}
 				if l.retireReq.Load() && p.sendCount.Load() > 1 {
-					select {
-					case l.jobCh <- stripeJob{retire: true}:
-					default:
-					}
 					continue
 				}
 				kept = append(kept, l)
@@ -629,11 +681,17 @@ func (p *SpliceStripePump) runAppReader() {
 		}
 
 		if n > 0 {
+			if p.readerKicked.Load() {
+				p.readerMu.Lock()
+				_ = p.app.SetReadDeadline(time.Time{})
+				p.readerKicked.Store(false)
+				p.readerMu.Unlock()
+			}
 			seq := nextSeq
 			nextSeq++
 			select {
 			case l.jobCh <- stripeJob{seq: seq, n: n, spliced: spliced, bufPtr: bufPtr}:
-				l.heldByReader.Store(false)
+				// runSendLeg clears heldByReader upon receiving the job.
 			case <-p.ctx.Done():
 				l.heldByReader.Store(false)
 				p.inFlightSend.Add(-1)
@@ -666,7 +724,24 @@ func (p *SpliceStripePump) runAppReader() {
 				return
 			}
 			l.heldByReader.Store(false)
+			if isTimeout(err) && p.readerKicked.Load() {
+				p.readerMu.Lock()
+				_ = p.app.SetReadDeadline(time.Time{})
+				p.readerKicked.Store(false)
+				p.readerMu.Unlock()
+				p.inFlightSend.Add(-1)
+				if l.retireReq.Load() {
+					select {
+					case l.jobCh <- stripeJob{retire: true}:
+					default:
+					}
+				} else {
+					p.pushReady(l)
+				}
+				continue
+			}
 			if err == nil {
+				p.inFlightSend.Add(-1)
 				p.pushReady(l)
 				continue
 			}
@@ -696,24 +771,73 @@ func (p *SpliceStripePump) runAppReader() {
 	}
 }
 
-func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg) {
-	if l.sendRetired.CompareAndSwap(false, true) {
-		p.sendCount.Add(-1)
-		if p.cfg.OnLegRetired != nil {
-			p.cfg.OnLegRetired()
-		}
-		p.readyMu.Lock()
-		p.readyCond.Broadcast()
+// tryCommitSendRetire atomically checks (under p.readyMu) that l is neither
+// held by runAppReader nor has an undrained job, removes it from p.ready, and
+// transitions it to sendRetired while keeping sendCount >= 1 when requireSibling
+// is true. Because popReady also sets heldByReader and checks sendRetired under
+// p.readyMu, runAppReader can never enqueue a chunk onto a retired leg.
+func (p *SpliceStripePump) tryCommitSendRetire(l *stripeLeg, requireSibling bool) bool {
+	p.readyMu.Lock()
+	if l.sendRetired.Load() {
 		p.readyMu.Unlock()
-		var hdr [stripeHdrLen]byte
-		hdr[0] = stripeFlagRetire
-		_ = writeFullRaw(l.conn, hdr[:])
-		closeWrite(l.conn)
-		l.sendClosed.Store(true)
-		if l.dir == network.DirUpload || l.recvRetired.Load() {
-			l.conn.Close()
-		}
+		return true
 	}
+	if requireSibling && (l.heldByReader.Load() || len(l.jobCh) > 0) {
+		p.readyMu.Unlock()
+		return false
+	}
+	if requireSibling {
+		for {
+			cur := p.sendCount.Load()
+			if cur <= 1 {
+				p.readyMu.Unlock()
+				return false
+			}
+			if p.sendCount.CompareAndSwap(cur, cur-1) {
+				if !l.sendRetired.CompareAndSwap(false, true) {
+					p.sendCount.Add(1)
+					p.readyMu.Unlock()
+					return true
+				}
+				break
+			}
+		}
+	} else {
+		if !l.sendRetired.CompareAndSwap(false, true) {
+			p.readyMu.Unlock()
+			return true
+		}
+		p.sendCount.Add(-1)
+	}
+	kept := p.ready[:0]
+	for _, r := range p.ready {
+		if r == nil || r == l || r.sendRetired.Load() {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	p.ready = kept
+	p.readyCond.Broadcast()
+	p.readyMu.Unlock()
+	return true
+}
+
+func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg, requireSibling bool) bool {
+	if !p.tryCommitSendRetire(l, requireSibling) {
+		return false
+	}
+	if p.cfg.OnLegRetired != nil {
+		p.cfg.OnLegRetired()
+	}
+	var hdr [stripeHdrLen]byte
+	hdr[0] = stripeFlagRetire
+	_ = writeFullRaw(l.conn, hdr[:])
+	closeWrite(l.conn)
+	l.sendClosed.Store(true)
+	if l.dir == network.DirUpload || l.recvRetired.Load() {
+		l.conn.Close()
+	}
+	return true
 }
 
 func (p *SpliceStripePump) sendControlFrame(l *stripeLeg, ctrlSeq uint64) error {
@@ -733,42 +857,51 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 	}()
 
 	for {
-		if l.retireReq.Load() && p.sendCount.Load() > 1 {
-			p.sendRetireFrame(l)
-			return
-		}
-
-		// Drain any queued control frames before re-advertising readiness.
-		for {
-			select {
-			case ctrlSeq := <-l.ctrlCh:
-				if err := p.sendControlFrame(l, ctrlSeq); err != nil {
-					p.abort()
-					return
-				}
-			default:
-				goto drained
-			}
-		}
-	drained:
-
+		// Always drain any already-assigned job (data or EOF) BEFORE honoring
+		// retireReq so an assigned sequence number is never silently dropped.
 		var job stripeJob
 		hasJob := false
 		select {
 		case job = <-l.jobCh:
+			l.heldByReader.Store(false)
 			hasJob = true
 		case <-p.ctx.Done():
 			return
 		default:
 		}
+		if !hasJob && l.retireReq.Load() && !l.heldByReader.Load() {
+			if p.sendRetireFrame(l, true) {
+				return
+			}
+		}
+
+		// Drain any queued control frames before re-advertising readiness.
+		if !hasJob {
+			for {
+				select {
+				case ctrlSeq := <-l.ctrlCh:
+					if err := p.sendControlFrame(l, ctrlSeq); err != nil {
+						p.abort()
+						return
+					}
+				default:
+					goto drained
+				}
+			}
+		}
+	drained:
 		if !hasJob {
 			select {
+			case job = <-l.jobCh:
+				l.heldByReader.Store(false)
+				hasJob = true
 			case <-p.sendDone:
 				select {
 				case job = <-l.jobCh:
+					l.heldByReader.Store(false)
 					hasJob = true
 				default:
-					p.sendRetireFrame(l)
+					p.sendRetireFrame(l, false)
 					return
 				}
 			case <-p.ctx.Done():
@@ -777,7 +910,25 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 			}
 		}
 		if !hasJob {
-			p.pushReady(l)
+			if l.retireReq.Load() && !l.heldByReader.Load() && p.sendRetireFrame(l, true) {
+				return
+			}
+			// Keep the leg selectable if it is the last surviving send leg;
+			// otherwise stay off p.ready so retirement finishes promptly.
+			if !l.retireReq.Load() || p.sendCount.Load() <= 1 {
+				p.readyMu.Lock()
+				if !l.sendRetired.Load() && (!l.retireReq.Load() || p.sendCount.Load() <= 1) {
+					p.ready = append(p.ready, l)
+					p.readyCond.Signal()
+				}
+				p.readyMu.Unlock()
+			}
+			retireWait := l.retireCh
+			if l.heldByReader.Load() || (l.retireReq.Load() && p.sendCount.Load() <= 1) {
+				// Either runAppReader owns this leg for an in-flight chunk, or
+				// we are the last send leg waiting for a sibling.
+				retireWait = nil
+			}
 
 			for {
 				select {
@@ -789,13 +940,25 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 					// Do NOT re-push l into p.ready: it is still waiting for a job.
 					continue
 				case job = <-l.jobCh:
+					l.heldByReader.Store(false)
 					hasJob = true
+				case <-retireWait:
+					if l.heldByReader.Load() {
+						retireWait = nil
+						continue
+					}
+					if p.sendRetireFrame(l, true) {
+						return
+					}
+					retireWait = nil
+					continue
 				case <-p.sendDone:
 					select {
 					case job = <-l.jobCh:
+						l.heldByReader.Store(false)
 						hasJob = true
 					default:
-						p.sendRetireFrame(l)
+						p.sendRetireFrame(l, false)
 						return
 					}
 				case <-p.ctx.Done():
@@ -806,8 +969,10 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 		}
 
 		if job.retire {
-			p.sendRetireFrame(l)
-			return
+			if !l.heldByReader.Load() && p.sendRetireFrame(l, true) {
+				return
+			}
+			continue
 		}
 
 		if job.eof {
@@ -895,8 +1060,20 @@ func (p *SpliceStripePump) runRecvLeg(l *stripeLeg) {
 			_ = l.conn.SetReadDeadline(time.Now().Add(time.Second))
 			_, _ = io.Copy(io.Discard, l.conn)
 			l.recvRetired.Store(true)
-			if l.dir == network.DirDownload || l.sendClosed.Load() {
+			if l.dir == network.DirDownload {
 				l.conn.Close()
+				return
+			}
+			// Coordinated bidirectional retirement: once the peer retires its
+			// send half of this socket, stop scheduling our send half on it and
+			// reply with stripeFlagRetire so the socket closes cleanly before any
+			// CDN/proxy age cut.
+			p.requestRetire(l)
+			if l.sendClosed.Load() {
+				l.conn.Close()
+			} else if p.sendCount.Load() <= 1 && p.cfg.RequestLeg != nil && !p.aborted.Load() {
+				p.monitorWg.Add(1)
+				go p.handlePeerLegRequest(l, true)
 			}
 			return
 		}
@@ -1139,10 +1316,7 @@ func (p *SpliceStripePump) handlePeerLegRequest(l *stripeLeg, retireSender bool)
 	p.lastPeerReplace = time.Now()
 	p.peerReplaceMu.Unlock()
 	if retireSender && !l.sendRetired.Load() {
-		l.retireReq.Store(true)
-		p.readyMu.Lock()
-		p.readyCond.Signal()
-		p.readyMu.Unlock()
+		p.requestRetire(l)
 	}
 	if p.cfg.Logger != nil {
 		p.cfg.Logger.Infof("splice stripe hot-added leg for peer request (retire_sender=%v, leg=%d)", retireSender, l.id)
@@ -1166,20 +1340,9 @@ func (p *SpliceStripePump) runMonitor() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	ageCooldown := 10 * time.Second
-	if p.cfg.MaxConnAge > 0 {
-		if p.cfg.MaxConnAge < 10*time.Second {
-			ageCooldown = p.cfg.MaxConnAge / 4
-		} else if c := p.cfg.MaxConnAge / 4; c > ageCooldown {
-			ageCooldown = c
-			if ageCooldown > 20*time.Second {
-				ageCooldown = 20 * time.Second
-			}
-		}
-	}
 	const degradedCooldown = 5 * time.Second
 
-	var lastRotate time.Time
+	var lastDegradedRotate time.Time
 	var prevSendBytes uint64
 	var prevTotalRecv uint64
 	var idleTicks int
@@ -1230,7 +1393,6 @@ func (p *SpliceStripePump) runMonitor() {
 			if deltaTotal < 64<<10 {
 				idleTicks++
 				if idleTicks >= 3 {
-					p.readyMu.Lock()
 					var keep *stripeLeg
 					for _, l := range activeSend {
 						if l.heldByReader.Load() {
@@ -1241,28 +1403,17 @@ func (p *SpliceStripePump) runMonitor() {
 					if keep == nil && len(activeSend) > 0 {
 						keep = activeSend[0]
 					}
-					shedCount := 0
+					var toShed []*stripeLeg
 					for _, l := range activeSend {
 						if l == keep || l.heldByReader.Load() {
 							continue
 						}
-						l.retireReq.Store(true)
-						select {
-						case l.jobCh <- stripeJob{retire: true}:
-						default:
-						}
-						shedCount++
+						toShed = append(toShed, l)
 					}
-					kept := p.ready[:0]
-					for _, l := range p.ready {
-						if l == nil || l.retireReq.Load() || l.sendRetired.Load() {
-							continue
-						}
-						kept = append(kept, l)
+					for _, l := range toShed {
+						p.requestRetire(l)
 					}
-					p.ready = kept
-					p.readyCond.Broadcast()
-					p.readyMu.Unlock()
+					shedCount := len(toShed)
 					idleTicks = 0
 					if shedCount > 0 && p.cfg.Logger != nil {
 						p.cfg.Logger.Debugf("splice stripe shed %d idle leg(s)", shedCount)
@@ -1369,26 +1520,27 @@ func (p *SpliceStripePump) runMonitor() {
 			}
 		}
 
-		canDegraded := lastRotate.IsZero() || time.Since(lastRotate) >= degradedCooldown
-		canAge := p.cfg.RequestLeg != nil && (lastRotate.IsZero() || time.Since(lastRotate) >= ageCooldown)
+		canDegraded := lastDegradedRotate.IsZero() || time.Since(lastDegradedRotate) >= degradedCooldown
 
-		var candidate *stripeLeg
-		var ageCandidate bool
+		// Deadline-driven age replacement: collect every leg past its rotation
+		// threshold so a cohort of equally aged legs rotates in time instead of
+		// starving behind a fixed per-leg cooldown.
+		var ageCandidates []*stripeLeg
+		var degradedCandidate *stripeLeg
 		now := time.Now()
 		for _, l := range activeSend {
-			if canAge && p.cfg.MaxConnAge > 0 && now.Sub(l.born) >= p.cfg.MaxConnAge*4/5 {
-				candidate = l
-				ageCandidate = true
-				break
+			if p.cfg.RequestLeg != nil && p.cfg.MaxConnAge > 0 && now.Sub(l.born) >= p.cfg.MaxConnAge*4/5 {
+				ageCandidates = append(ageCandidates, l)
+				continue
 			}
-			if !canDegraded || len(activeSend) < 2 || l.pendingReplace.Load() {
+			if degradedCandidate != nil || !canDegraded || len(activeSend) < 2 || l.pendingReplace.Load() {
 				continue
 			}
 			if maxDelivery > 0 {
 				if tp, ok := paths[l.id]; ok && tp.RTT >= 5*time.Millisecond && tp.BytesAcked >= 512<<10 && tp.DeliveryRate > 0 && tp.DeliveryRate < maxDelivery/4 {
 					if l.slowRun.Add(1) >= 2 {
-						candidate = l
-						break
+						degradedCandidate = l
+						continue
 					}
 				} else {
 					l.slowRun.Store(0)
@@ -1397,8 +1549,8 @@ func (p *SpliceStripePump) runMonitor() {
 			if zeroBackoffSibling {
 				if d, ok := network.TCPDeliveryInfo(l.conn); ok && d.Backoff >= 2 {
 					if l.backoffRun.Add(1) >= 2 {
-						candidate = l
-						break
+						degradedCandidate = l
+						continue
 					}
 				} else {
 					l.backoffRun.Store(0)
@@ -1406,38 +1558,53 @@ func (p *SpliceStripePump) runMonitor() {
 			}
 		}
 
-		if candidate != nil {
+		if len(ageCandidates) > 0 {
+			for _, l := range ageCandidates {
+				if p.aborted.Load() || p.ctx.Err() != nil {
+					return
+				}
+				reqCtx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+				newConn, born, err := p.cfg.RequestLeg(reqCtx, l.dir)
+				cancel()
+				if err != nil {
+					continue
+				}
+				if err := p.AddLeg(newConn, born, l.dir); err == nil {
+					p.requestRetire(l)
+				}
+			}
+			continue
+		}
+
+		if degradedCandidate != nil {
 			if p.cfg.RequestLeg != nil {
 				reqCtx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
-				newConn, born, err := p.cfg.RequestLeg(reqCtx, candidate.dir)
+				newConn, born, err := p.cfg.RequestLeg(reqCtx, degradedCandidate.dir)
 				cancel()
 				if err == nil {
-					if err := p.AddLeg(newConn, born, candidate.dir); err == nil {
-						candidate.retireReq.Store(true)
-						p.readyMu.Lock()
-						p.readyCond.Signal()
-						p.readyMu.Unlock()
-						lastRotate = time.Now()
+					if err := p.AddLeg(newConn, born, degradedCandidate.dir); err == nil {
+						p.requestRetire(degradedCandidate)
+						lastDegradedRotate = time.Now()
 						continue
 					}
 				}
-			} else if !ageCandidate {
+			} else {
 				// Client-side: ask server to hot-add a replacement (seq=1) and
 				// mark this leg pendingReplace so AddLeg retires it seamlessly.
 				var notify *stripeLeg
 				for _, l := range activeSend {
-					if l != candidate && !l.pendingReplace.Load() {
+					if l != degradedCandidate && !l.pendingReplace.Load() {
 						notify = l
 						break
 					}
 				}
 				if notify != nil {
-					candidate.pendingReplace.Store(true)
+					degradedCandidate.pendingReplace.Store(true)
 					select {
 					case notify.ctrlCh <- 1:
-						lastRotate = time.Now()
+						lastDegradedRotate = time.Now()
 					default:
-						candidate.pendingReplace.Store(false)
+						degradedCandidate.pendingReplace.Store(false)
 					}
 					continue
 				}
@@ -1482,7 +1649,7 @@ func (p *SpliceStripePump) runMonitor() {
 							l.recvSlowRun.Store(0)
 							select {
 							case l.ctrlCh <- 0:
-								lastRotate = time.Now()
+								lastDegradedRotate = time.Now()
 							default:
 							}
 							break

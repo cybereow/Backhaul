@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/musix/backhaul/internal/utils/handlers"
@@ -169,6 +170,7 @@ type prefixConn struct {
 	net.Conn
 	pre         *bytes.Buffer
 	closeNon101 bool
+	respMu      sync.Mutex
 	respChecked bool
 	respBuf     []byte
 }
@@ -237,12 +239,24 @@ func writeAllConn(c net.Conn, b []byte) error {
 // socket for subsequent requests (e.g. /pull/socket/tunnel). Handles headers
 // split across writes, replaces existing "Connection: keep-alive", and skips
 // 1xx interim responses (e.g. 103 Early Hints) to inspect the final response.
+func (c *prefixConn) isRespChecked() bool {
+	c.respMu.Lock()
+	done := c.respChecked
+	c.respMu.Unlock()
+	return done
+}
+
 func (c *prefixConn) Write(p []byte) (int, error) {
-	if !c.closeNon101 || c.respChecked {
+	if !c.closeNon101 || c.isRespChecked() {
 		return c.Conn.Write(p)
 	}
 	if len(p) == 0 {
 		return 0, nil
+	}
+	c.respMu.Lock()
+	if c.respChecked {
+		c.respMu.Unlock()
+		return c.Conn.Write(p)
 	}
 	c.respBuf = append(c.respBuf, p...)
 
@@ -250,12 +264,14 @@ func (c *prefixConn) Write(p []byte) (int, error) {
 		// Wait until we can decide whether this is an HTTP response.
 		if len(c.respBuf) < 5 {
 			if bytes.HasPrefix([]byte("HTTP/"), c.respBuf) {
+				c.respMu.Unlock()
 				return len(p), nil
 			}
 			// Not an HTTP response: flush raw and stop inspecting.
 			raw := c.respBuf
 			c.respBuf = nil
 			c.respChecked = true
+			c.respMu.Unlock()
 			if err := writeAllConn(c.Conn, raw); err != nil {
 				return 0, err
 			}
@@ -265,6 +281,7 @@ func (c *prefixConn) Write(p []byte) (int, error) {
 			raw := c.respBuf
 			c.respBuf = nil
 			c.respChecked = true
+			c.respMu.Unlock()
 			if err := writeAllConn(c.Conn, raw); err != nil {
 				return 0, err
 			}
@@ -277,10 +294,13 @@ func (c *prefixConn) Write(p []byte) (int, error) {
 				raw := c.respBuf
 				c.respBuf = nil
 				c.respChecked = true
+				c.respMu.Unlock()
 				if err := writeAllConn(c.Conn, raw); err != nil {
 					return 0, err
 				}
+				return len(p), nil
 			}
+			c.respMu.Unlock()
 			return len(p), nil
 		}
 
@@ -294,6 +314,7 @@ func (c *prefixConn) Write(p []byte) (int, error) {
 			raw := c.respBuf
 			c.respBuf = nil
 			c.respChecked = true
+			c.respMu.Unlock()
 			if err := writeAllConn(c.Conn, raw); err != nil {
 				return 0, err
 			}
@@ -307,9 +328,11 @@ func (c *prefixConn) Write(p []byte) (int, error) {
 			interim := c.respBuf[:blockEnd]
 			rest := append([]byte(nil), c.respBuf[blockEnd:]...)
 			c.respBuf = rest
+			c.respMu.Unlock()
 			if err := writeAllConn(c.Conn, interim); err != nil {
 				return 0, err
 			}
+			c.respMu.Lock()
 			continue
 		}
 
@@ -321,19 +344,20 @@ func (c *prefixConn) Write(p []byte) (int, error) {
 		out = append(out, tail...)
 		c.respBuf = nil
 		c.respChecked = true
+		c.respMu.Unlock()
 		if err := writeAllConn(c.Conn, out); err != nil {
 			return 0, err
 		}
 		return len(p), nil
 	}
-
+	c.respMu.Unlock()
 	return len(p), nil
 }
 
 // ReadFrom prevents Go's io.Copy from promoting *net.TCPConn.ReadFrom and
 // bypassing Write before the first HTTP response of an Upgrade has been checked.
 func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
-	if !c.closeNon101 || c.respChecked {
+	if !c.closeNon101 || c.isRespChecked() {
 		if handlers.SplicePipeUsable() {
 			if rf, ok := c.Conn.(io.ReaderFrom); ok {
 				return rf.ReadFrom(r)
@@ -343,7 +367,7 @@ func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
 	}
 	var total int64
 	buf := make([]byte, 32<<10)
-	for !c.respChecked {
+	for !c.isRespChecked() {
 		n, rerr := r.Read(buf)
 		if n > 0 {
 			w, werr := c.Write(buf[:n])
@@ -374,10 +398,15 @@ func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
 // sending; without it they fall back to closing the whole connection, which cuts
 // a proxied exchange short.
 func (c *prefixConn) flushRespBuf() {
+	c.respMu.Lock()
+	var raw []byte
 	if len(c.respBuf) > 0 {
-		raw := c.respBuf
+		raw = c.respBuf
 		c.respBuf = nil
 		c.respChecked = true
+	}
+	c.respMu.Unlock()
+	if len(raw) > 0 {
 		_ = writeAllConn(c.Conn, raw)
 	}
 }

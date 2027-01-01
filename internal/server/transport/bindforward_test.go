@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -414,4 +415,29 @@ func TestPrefixConnCloseNon101SplitKeepAliveAnd1xx(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrefixConnWriteCloseNoRace(t *testing.T) {
+	a, b := net.Pipe()
+	c := &prefixConn{Conn: a, closeNon101: true}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, b)
+	}()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 64; i++ {
+			_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\n"))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = c.Close()
+	}()
+	wg.Wait()
+	_ = b.Close()
+	<-done
 }

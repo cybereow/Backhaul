@@ -4,6 +4,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/musix/backhaul/config"
+	"github.com/musix/backhaul/internal/utils/handlers"
 )
 
 func TestReserveStripeLegsAtomicCapAndHeadroom(t *testing.T) {
@@ -84,5 +88,129 @@ func TestReserveStripeLegsRawStripe8(t *testing.T) {
 	s.activeStripeLegs.Add(-4)
 	if got := s.reserveStripeLegs(rawStripe); got != 4 {
 		t.Fatalf("reserveStripeLegs(8) after release = %d, want 4", got)
+	}
+}
+
+func TestNegotiateRaw3CapabilityMatrix(t *testing.T) {
+	tests := []struct {
+		name             string
+		useRaw           bool
+		wantResume       bool
+		mode             config.TransportType
+		rawReplay        string
+		resumeWindow     time.Duration
+		caps             uint32
+		wantRaw3         bool
+		wantAllowOffload bool
+		wantLegacy       bool
+		wantPrefix       string
+	}{
+		{
+			name:             "new client auto ws negotiates RAW3O",
+			useRaw:           true,
+			wantResume:       true,
+			mode:             config.WS,
+			rawReplay:        "auto",
+			caps:             handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffload,
+			wantRaw3:         true,
+			wantAllowOffload: true,
+			wantPrefix:       handlers.RawFlowReplayOffloadPrefix,
+		},
+		{
+			name:             "new client always replay sends RAW3",
+			useRaw:           true,
+			wantResume:       true,
+			mode:             config.WS,
+			rawReplay:        "always",
+			caps:             handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffload,
+			wantRaw3:         true,
+			wantAllowOffload: false,
+			wantPrefix:       handlers.RawFlowReplayPrefix,
+		},
+		{
+			name:             "new client wss disables offload and sends RAW3",
+			useRaw:           true,
+			wantResume:       true,
+			mode:             config.WSS,
+			rawReplay:        "auto",
+			caps:             handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffload,
+			wantRaw3:         true,
+			wantAllowOffload: false,
+			wantPrefix:       handlers.RawFlowReplayPrefix,
+		},
+		{
+			name:             "legacy 1<<2 client never receives RAW3O and falls back to RAW3N",
+			useRaw:           true,
+			wantResume:       true,
+			mode:             config.WS,
+			rawReplay:        "auto",
+			caps:             handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffloadLegacy,
+			wantRaw3:         true,
+			wantAllowOffload: false,
+			wantLegacy:       true,
+			wantPrefix:       handlers.RawFlowNoReplayPrefix,
+		},
+		{
+			name:             "legacy 1<<2 client on wss also falls back to RAW3N",
+			useRaw:           true,
+			wantResume:       true,
+			mode:             config.WSS,
+			rawReplay:        "always",
+			caps:             handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffloadLegacy,
+			wantRaw3:         true,
+			wantAllowOffload: false,
+			wantLegacy:       true,
+			wantPrefix:       handlers.RawFlowNoReplayPrefix,
+		},
+		{
+			name:             "pre-offload RAW3 client keeps RAW3 replay without offload",
+			useRaw:           true,
+			wantResume:       true,
+			mode:             config.WS,
+			rawReplay:        "auto",
+			caps:             handlers.CapRawResume | handlers.CapRawReplay,
+			wantRaw3:         true,
+			wantAllowOffload: false,
+			wantLegacy:       false,
+			wantPrefix:       handlers.RawFlowReplayPrefix,
+		},
+		{
+			name:             "dual-bit client prefers negotiated RAW3O",
+			useRaw:           true,
+			wantResume:       true,
+			mode:             config.WS,
+			rawReplay:        "auto",
+			caps:             handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffloadLegacy | handlers.CapRawSpliceOffload,
+			wantRaw3:         true,
+			wantAllowOffload: true,
+			wantLegacy:       false,
+			wantPrefix:       handlers.RawFlowReplayOffloadPrefix,
+		},
+		{
+			name:       "raw_replay off disables RAW3",
+			useRaw:     true,
+			wantResume: true,
+			mode:       config.WS,
+			rawReplay:  "off",
+			caps:       handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffload,
+			wantRaw3:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRaw3, gotOffload, gotLegacy := negotiateRaw3(tc.useRaw, tc.wantResume, tc.mode, tc.rawReplay, tc.resumeWindow, tc.caps)
+			if gotRaw3 != tc.wantRaw3 || gotOffload != tc.wantAllowOffload || gotLegacy != tc.wantLegacy {
+				t.Fatalf("negotiateRaw3() = (%v, %v, %v), want (%v, %v, %v)",
+					gotRaw3, gotOffload, gotLegacy, tc.wantRaw3, tc.wantAllowOffload, tc.wantLegacy)
+			}
+			if tc.wantRaw3 {
+				msg := raw3OpenMessage(0x25b1d17f61b143cd, "80", !gotLegacy, gotOffload)
+				want := tc.wantPrefix + "25b1d17f61b143cd|80"
+				if msg != want {
+					t.Fatalf("raw3OpenMessage() = %q, want %q", msg, want)
+				}
+			}
+		})
 	}
 }

@@ -1240,20 +1240,13 @@ func (s *WsTransport) handleLoop() {
 					var raw3ID uint64
 					var raw3Grant *handlers.ReplayGrant
 					flowID := ""
-					useRaw3 := useRaw && wantResume && s.config.RawReplay != "off" && s.config.ResumeWindow >= 0 && caps&handlers.CapRawReplay != 0
-					allowOffload := useRaw3 && s.config.Mode == config.WS && s.config.RawReplay != "always" && caps&handlers.CapRawSpliceOffload != 0
+					useRaw3, allowOffload, legacyOffloadClient := negotiateRaw3(useRaw, wantResume, s.config.Mode, s.config.RawReplay, s.config.ResumeWindow, caps)
 					if useRaw3 {
 						raw3ID = newFlowID()
-						raw3Grant = handlers.DefaultReplayBudget.Open(false)
-						if raw3Grant != nil {
-							prefix := handlers.RawFlowReplayPrefix
-							if allowOffload {
-								prefix = handlers.RawFlowReplayOffloadPrefix
-							}
-							open = prefix + formatRawFlowID(raw3ID) + "|" + open
-						} else {
-							open = handlers.RawFlowNoReplayPrefix + formatRawFlowID(raw3ID) + "|" + open
+						if !legacyOffloadClient {
+							raw3Grant = handlers.DefaultReplayBudget.Open(false)
 						}
+						open = raw3OpenMessage(raw3ID, open, raw3Grant != nil, allowOffload)
 					} else if useRaw && s.config.MaxConnAge > 0 && caps&handlers.CapRawResume != 0 {
 						// Legacy RAW2: drained moves only.
 						flowID = newRawFlowID()

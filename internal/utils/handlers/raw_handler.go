@@ -49,9 +49,13 @@ const (
 	// CapRawReplay: the client supports enveloped raw flows (RAW3) with
 	// make-before-break moves and unannounced-drop replay resume.
 	CapRawReplay = 1 << 1
-	// CapRawSpliceOffload: the client supports in-place hcRawSwitch handoff
-	// from enveloped RAW3 to a zero-copy raw/splice(2) stream for bulk flows.
-	CapRawSpliceOffload = 1 << 2
+	// CapRawSpliceOffloadLegacy was advertised by pre-RAW3O clients that treated
+	// "RAW3|" as implicitly allowing hcRawSwitch offload and do not understand
+	// "RAW3O|". Kept reserved so servers never send "RAW3O|" to them.
+	CapRawSpliceOffloadLegacy = 1 << 2
+	// CapRawSpliceOffload: the client supports per-flow offload negotiation via
+	// the "RAW3O|" prefix and gated in-place hcRawSwitch handoff for bulk flows.
+	CapRawSpliceOffload = 1 << 3
 )
 
 // Wire prefixes for enveloped resumable raw flows (RAW3).

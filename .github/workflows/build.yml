@@ -37,7 +37,11 @@ jobs:
 
   build-linux-amd64-openssl:
     name: Build (linux/amd64, openssl)
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 (baseline amd64 / x86-64-v1). ubuntu-latest moved to
+    # Ubuntu 26.04 with amd64v3 packages, which stamps x86-64-v3 into the cgo
+    # binary's .note.gnu.property and breaks older CPUs with
+    # "CPU ISA level is lower than required".
+    runs-on: ubuntu-24.04
     env:
       GOOS: linux
       GOARCH: amd64
@@ -57,6 +61,16 @@ jobs:
 
       - name: Build
         run: go build -ldflags="-s -w -X github.com/musix/backhaul/cmd.BuildCommit=${{ github.sha }}" -tags openssl -o backhaul_linux_amd64_openssl .
+
+      - name: Verify baseline x86-64 ISA compatibility
+        run: |
+          set -euo pipefail
+          notes="$(readelf -n backhaul_linux_amd64_openssl || true)"
+          printf '%s\n' "$notes"
+          if printf '%s\n' "$notes" | grep -Eq 'x86 ISA needed:.*x86-64-v[234]'; then
+            echo "::error::backhaul_linux_amd64_openssl requires CPU ISA level above x86-64-v1"
+            exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

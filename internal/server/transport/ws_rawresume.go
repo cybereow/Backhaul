@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/musix/backhaul/config"
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/handlers"
 	"github.com/musix/backhaul/internal/utils/network"
@@ -17,6 +18,35 @@ import (
 
 func formatRawFlowID(id uint64) string {
 	return fmt.Sprintf("%016x", id)
+}
+
+// negotiateRaw3 decides whether a raw flow should use RAW3, whether in-place
+// hcRawSwitch splice offload is permitted, and whether the client advertised
+// only the legacy pre-RAW3O offload bit (1<<2).
+//
+// Pre-RAW3O clients do not recognize "RAW3O|" and unconditionally enable
+// hcRawSwitch offload on "RAW3|". Falling back to "RAW3N|" avoids both the
+// unknown-prefix error and an aborted bulk flow on unsolicited hcRawSwitch.
+func negotiateRaw3(useRaw, wantResume bool, mode config.TransportType, rawReplay string, resumeWindow time.Duration, caps uint32) (useRaw3, allowOffload, legacyOffloadClient bool) {
+	useRaw3 = useRaw && wantResume && rawReplay != "off" && resumeWindow >= 0 && caps&handlers.CapRawReplay != 0
+	if !useRaw3 {
+		return false, false, false
+	}
+	hasNegotiatedOffload := caps&handlers.CapRawSpliceOffload != 0
+	legacyOffloadClient = caps&handlers.CapRawSpliceOffloadLegacy != 0 && !hasNegotiatedOffload
+	allowOffload = mode == config.WS && rawReplay != "always" && hasNegotiatedOffload
+	return true, allowOffload, legacyOffloadClient
+}
+
+func raw3OpenMessage(flowID uint64, remoteAddr string, withReplay, allowOffload bool) string {
+	prefix := handlers.RawFlowNoReplayPrefix
+	if withReplay {
+		prefix = handlers.RawFlowReplayPrefix
+		if allowOffload {
+			prefix = handlers.RawFlowReplayOffloadPrefix
+		}
+	}
+	return prefix + formatRawFlowID(flowID) + "|" + remoteAddr
 }
 
 func parseRawFlowID(s string) (uint64, bool) {
@@ -426,11 +456,7 @@ func (s *WsTransport) reopenRawFlow(ctx context.Context, f *rawResumableFlow) er
 	if err != nil {
 		return err
 	}
-	prefix := handlers.RawFlowReplayPrefix
-	if f.allowOffload {
-		prefix = handlers.RawFlowReplayOffloadPrefix
-	}
-	msg := fmt.Sprintf("%s%s|%s", prefix, formatRawFlowID(f.id), f.remoteAddr)
+	msg := raw3OpenMessage(f.id, f.remoteAddr, f.replay, f.allowOffload)
 	if err := tc.conn.WriteMessage(network.TextMessage, []byte(msg)); err != nil {
 		tc.conn.Close()
 		g.release(tc.conn)

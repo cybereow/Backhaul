@@ -122,3 +122,27 @@ func TestWsRefillOwed(t *testing.T) {
 		t.Fatalf("owed %d, want it capped at the floor 4", got)
 	}
 }
+
+func TestWsReconcilePoolDeficit(t *testing.T) {
+	c := &WsTransport{config: &WsConfig{ConnPoolSize: 16}}
+	atomic.StoreInt32(&c.poolConnections, 2)
+	atomic.StoreInt32(&c.pendingDials, 1)
+
+	if got := c.reconcilePoolDeficit(); got != 13 {
+		t.Fatalf("reconcilePoolDeficit() = %d, want 13", got)
+	}
+	if got := atomic.LoadInt32(&c.owedConns); got != 13 {
+		t.Fatalf("owedConns = %d, want 13", got)
+	}
+
+	// Already at target: must not raise owedConns.
+	atomic.StoreInt32(&c.owedConns, 0)
+	atomic.StoreInt32(&c.poolConnections, 16)
+	atomic.StoreInt32(&c.pendingDials, 0)
+	if got := c.reconcilePoolDeficit(); got != 0 {
+		t.Fatalf("reconcilePoolDeficit() at floor = %d, want 0", got)
+	}
+	if got := atomic.LoadInt32(&c.owedConns); got != 0 {
+		t.Fatalf("owedConns at floor = %d, want 0", got)
+	}
+}

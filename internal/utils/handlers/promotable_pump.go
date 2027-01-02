@@ -551,8 +551,8 @@ func (p *PumpSwapper) FreezeUp(ctx context.Context) (uint64, error) {
 		p.frozen = true
 		p.upLimit = p.upBytes.Load()
 		n := p.upLimit
-		p.mu.Unlock()
 		close(ack)
+		p.mu.Unlock()
 		return n, nil
 	}
 	// The upload pump may be parked in app.Read: wake it. It owns that read
@@ -1128,8 +1128,8 @@ func (p *PumpSwapper) pumpAppToTunnel(usage *web.Usage, remotePort int, sniffer 
 				installCh = p.installCh
 				suspendCh = p.suspendCh
 				thawCh = p.thawCh
-				p.mu.Unlock()
 				close(ack)
+				p.mu.Unlock()
 				if isTimeout(srcErr) {
 					srcErr = nil
 				}

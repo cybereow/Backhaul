@@ -729,7 +729,6 @@ func (p *SpliceStripePump) runAppReader() {
 				_ = p.app.SetReadDeadline(time.Time{})
 				p.readerKicked.Store(false)
 				p.readerMu.Unlock()
-				p.inFlightSend.Add(-1)
 				if l.retireReq.Load() {
 					select {
 					case l.jobCh <- stripeJob{retire: true}:
@@ -741,7 +740,6 @@ func (p *SpliceStripePump) runAppReader() {
 				continue
 			}
 			if err == nil {
-				p.inFlightSend.Add(-1)
 				p.pushReady(l)
 				continue
 			}
@@ -832,7 +830,12 @@ func (p *SpliceStripePump) sendRetireFrame(l *stripeLeg, requireSibling bool) bo
 	var hdr [stripeHdrLen]byte
 	hdr[0] = stripeFlagRetire
 	_ = writeFullRaw(l.conn, hdr[:])
-	closeWrite(l.conn)
+	// Only half-close raw TCP legs; on TLS-backed legs CloseWrite emits
+	// close_notify, which CDNs may treat as tearing down the reverse stream.
+	// The in-band stripeFlagRetire frame already signals logical send end.
+	if l.writeTCP != nil {
+		closeWrite(l.conn)
+	}
 	l.sendClosed.Store(true)
 	if l.dir == network.DirUpload || l.recvRetired.Load() {
 		l.conn.Close()
@@ -983,7 +986,9 @@ func (p *SpliceStripePump) runSendLeg(l *stripeLeg) {
 				p.abort()
 				return
 			}
-			closeWrite(l.conn)
+			if l.writeTCP != nil {
+				closeWrite(l.conn)
+			}
 			return
 		}
 

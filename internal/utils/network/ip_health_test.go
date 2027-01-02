@@ -251,3 +251,23 @@ func TestIPHealthDirectionalPreferenceAndExploration(t *testing.T) {
 		t.Fatalf("upload preference/explore = %d/%d, want 6/2", ulBest, ulExplore)
 	}
 }
+
+func TestIPHealthDownloadIgnoresSenderDeliveryRate(t *testing.T) {
+	tr := newIPHealthTracker()
+	now := time.Now()
+	// Receive-dominant connection where local sender DeliveryRate is tiny (just ACKs),
+	// while actual BytesRecv/Busy reflects fast download.
+	tr.recordTCPPathDir("185.143.233.120", TCPPath{
+		RTT:          80 * time.Millisecond,
+		Retrans:      0,
+		DataSegsOut:  100,
+		BytesAcked:   10 << 10,
+		BytesRecv:    5 << 20,
+		Busy:         time.Second,
+		DeliveryRate: 1_000, // tiny sender ACK rate must not poison download score
+	}, DirDownload, now)
+	e := tr.entries["185.143.233.120"]
+	if e == nil || e.downRateEWMA < 4_000_000 {
+		t.Fatalf("expected downRateEWMA derived from BytesRecv/Busy (>=4MB/s), got %+v", e)
+	}
+}

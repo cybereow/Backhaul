@@ -390,6 +390,7 @@ func (c *WsTransport) poolMaintainer() {
 			// connections that are owed are refilled (see owedConns), gently, and
 			// never past the configured floor.
 			if now := time.Now(); c.gov.canStartTunnel(now) {
+				c.reconcilePoolDeficit()
 				maxPerTick := poolRefillPerTick
 				if c.gov.failing() {
 					maxPerTick = 1
@@ -680,7 +681,8 @@ func (c *WsTransport) refillOwedLimit(maxPerTick int) int {
 	deficit := poolRefillCount(c.config.ConnPoolSize, int(atomic.LoadInt32(&c.poolConnections)), int(atomic.LoadInt32(&c.pendingDials)), maxPerTick)
 	owed := int(atomic.LoadInt32(&c.owedConns))
 	if deficit <= 0 {
-		atomic.StoreInt32(&c.owedConns, 0)
+		// CompareAndSwap avoids erasing debt recorded concurrently by owe().
+		atomic.CompareAndSwapInt32(&c.owedConns, int32(owed), 0)
 		return 0
 	}
 	if owed <= 0 {

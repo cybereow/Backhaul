@@ -245,11 +245,14 @@ func (t *ipHealthTracker) recordTCPPathDir(ip string, p TCPPath, dir DialDirecti
 			dir = DirDownload
 		}
 	}
-	rate := float64(p.DeliveryRate)
-	if rate <= 0 && p.Busy > 0 {
-		if dir == DirDownload && p.BytesRecv > 0 {
+	var rate float64
+	if dir == DirDownload {
+		if p.Busy > 0 && p.BytesRecv > 0 {
 			rate = float64(p.BytesRecv) / p.Busy.Seconds()
-		} else if p.BytesAcked > 0 {
+		}
+	} else {
+		rate = float64(p.DeliveryRate)
+		if rate <= 0 && p.Busy > 0 && p.BytesAcked > 0 {
 			rate = float64(p.BytesAcked) / p.Busy.Seconds()
 		}
 	}

@@ -116,9 +116,6 @@ func UtlsDialTLSOpts(ctx context.Context, dialAddr string, serverName string, in
 			}
 			left := len(candidates) - i
 			perTry := rem / time.Duration(left)
-			if left > 1 && perTry > 3*time.Second {
-				perTry = 3 * time.Second
-			}
 			if perTry <= 0 {
 				perTry = rem
 			}

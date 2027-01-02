@@ -390,6 +390,7 @@ func (c *WsTransport) poolMaintainer() {
 			// connections that are owed are refilled (see owedConns), gently, and
 			// never past the configured floor.
 			if now := time.Now(); c.gov.canStartTunnel(now) {
+				c.reconcilePoolDeficit()
 				maxPerTick := poolRefillPerTick
 				if c.gov.failing() {
 					maxPerTick = 1
@@ -632,6 +633,7 @@ func (c *WsTransport) reconnectControl(old *network.WebSocketConn, oldDone <-cha
 
 			c.config.TunnelStatus = fmt.Sprintf("Connected (%s)", c.config.Mode)
 			c.logger.Info("control channel re-established, pool preserved")
+			c.reconcilePoolDeficit()
 			c.triggerRawProbe()
 
 			// Only the handler restarts here - poolMaintainer is still running
@@ -679,7 +681,8 @@ func (c *WsTransport) refillOwedLimit(maxPerTick int) int {
 	deficit := poolRefillCount(c.config.ConnPoolSize, int(atomic.LoadInt32(&c.poolConnections)), int(atomic.LoadInt32(&c.pendingDials)), maxPerTick)
 	owed := int(atomic.LoadInt32(&c.owedConns))
 	if deficit <= 0 {
-		atomic.StoreInt32(&c.owedConns, 0)
+		// CompareAndSwap avoids erasing debt recorded concurrently by owe().
+		atomic.CompareAndSwapInt32(&c.owedConns, int32(owed), 0)
 		return 0
 	}
 	if owed <= 0 {
@@ -699,6 +702,26 @@ func (c *WsTransport) owe() {
 	if int(atomic.AddInt32(&c.owedConns, 1)) > c.config.ConnPoolSize {
 		atomic.StoreInt32(&c.owedConns, int32(c.config.ConnPoolSize))
 	}
+}
+
+// reconcilePoolDeficit records debt for any idle + in-flight shortfall below
+// ConnPoolSize after the control channel recovers, so SG_Chan signals dropped
+// during a control outage cannot leave the pool permanently shrunk.
+func (c *WsTransport) reconcilePoolDeficit() int {
+	deficit := c.config.ConnPoolSize - int(atomic.LoadInt32(&c.poolConnections)) - int(atomic.LoadInt32(&c.pendingDials))
+	if deficit <= 0 {
+		return 0
+	}
+	owed := int(atomic.LoadInt32(&c.owedConns))
+	for owed < deficit {
+		c.owe()
+		next := int(atomic.LoadInt32(&c.owedConns))
+		if next <= owed {
+			break
+		}
+		owed = next
+	}
+	return deficit
 }
 
 // idleCeiling is the most idle plus in-flight tunnel connections the pool may
@@ -866,6 +889,9 @@ func (c *WsTransport) tunnelDialer() {
 			if err != nil {
 				c.logger.Debugf("unable to get port from websocket connection %s: %v", tunnelConn.RemoteAddr().String(), err)
 				tunnelConn.Close()
+				// Decrement poolConnections BEFORE recording debt so a concurrent
+				// refillOwed tick never sees a full pool and erases this debt.
+				leavePool()
 				if ctx.Err() == nil {
 					c.owe() // an idle pool connection died; the refill replaces it
 				}

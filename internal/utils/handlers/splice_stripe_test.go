@@ -1321,3 +1321,108 @@ func TestSpliceStripeCohortAgeRotation(t *testing.T) {
 	<-pA.done
 	<-pB.done
 }
+
+type closeWriteSpyConn struct {
+	net.Conn
+	closeWriteCalls atomic.Int32
+}
+
+func (c *closeWriteSpyConn) CloseWrite() error {
+	c.closeWriteCalls.Add(1)
+	return nil
+}
+
+func TestSpliceStripeNonTCPLegSkipsCloseWriteOnEOFAndRetire(t *testing.T) {
+	appASide, pumpAApp := stripeTCPPair(t)
+	appBSide, pumpBApp := stripeTCPPair(t)
+
+	rawA1, rawB1 := net.Pipe()
+	rawA2, rawB2 := net.Pipe()
+	spyA1 := &closeWriteSpyConn{Conn: rawA1}
+	spyA2 := &closeWriteSpyConn{Conn: rawA2}
+	now := time.Now()
+
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{
+		{Conn: spyA1, Born: now, Dir: network.DirAny},
+		{Conn: spyA2, Born: now, Dir: network.DirAny},
+	})
+	pB := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{
+		{Conn: rawB1, Born: now, Dir: network.DirAny},
+		{Conn: rawB2, Born: now, Dir: network.DirAny},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go pA.RunDirect(ctx, pumpAApp)
+	go pB.RunDirect(ctx, pumpBApp)
+
+	if _, err := appASide.Write([]byte("hello")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(appBSide, got); err != nil || string(got) != "hello" {
+		t.Fatalf("read = %q err=%v", got, err)
+	}
+	// Retire leg 1 while leg 2 stays open, then EOF leg 2.
+	pA.RetireLeg(pA.LegIDs()[0])
+	time.Sleep(100 * time.Millisecond)
+	_ = appASide.CloseWrite()
+	_ = appBSide.CloseWrite()
+	<-pA.done
+	<-pB.done
+
+	if c1, c2 := spyA1.closeWriteCalls.Load(), spyA2.closeWriteCalls.Load(); c1 != 0 || c2 != 0 {
+		t.Fatalf("expected non-TCP legs to skip CloseWrite (avoid TLS close_notify), got leg1=%d leg2=%d", c1, c2)
+	}
+}
+
+func TestSpliceStripeInFlightSendNotDoubleDecrementedOnKick(t *testing.T) {
+	appASide, pumpAApp := net.Pipe()
+	defer appASide.Close()
+	legA1, legB1 := net.Pipe()
+	legA2, legB2 := net.Pipe()
+	defer legB1.Close()
+	defer legB2.Close()
+
+	now := time.Now()
+	pA := NewSpliceStripePump(SpliceStripeConfig{ChunkCap: 64 << 10}, []SpliceStripeLegSpec{
+		{Conn: legA1, Born: now, Dir: network.DirAny},
+		{Conn: legA2, Born: now, Dir: network.DirAny},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go pA.RunDirect(ctx, pumpAApp)
+
+	// Wait until runAppReader is blocked on app.Read holding one leg.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if pA.inFlightSend.Load() == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := pA.inFlightSend.Load(); got != 1 {
+		t.Fatalf("expected inFlightSend=1 while blocked in Read, got %d", got)
+	}
+
+	// Retire the held leg to trigger readerKicked timeout, wait for reader to re-enter Read.
+	pA.legsMu.Lock()
+	var heldID uint64
+	for _, l := range pA.legs {
+		if l.heldByReader.Load() {
+			heldID = l.id
+			break
+		}
+	}
+	pA.legsMu.Unlock()
+	if heldID == 0 {
+		t.Fatal("expected one leg held by reader")
+	}
+	pA.RetireLeg(heldID)
+	time.Sleep(100 * time.Millisecond)
+	if got := pA.inFlightSend.Load(); got < 0 || got > 1 {
+		t.Fatalf("inFlightSend drifted after readerKicked timeout: got %d, want 0 or 1", got)
+	}
+	cancel()
+	<-pA.done
+}

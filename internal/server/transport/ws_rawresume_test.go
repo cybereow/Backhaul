@@ -281,3 +281,20 @@ func TestSpeedtestPartialClaimReleasesLockedTunnel(t *testing.T) {
 	}
 	tc.mu.Unlock()
 }
+
+func TestRawRotateRetryDelay(t *testing.T) {
+	const maxAge = 60 * time.Second
+	want := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+	for i, w := range want {
+		if got := rawRotateRetryDelay(2*time.Second, maxAge, i+1); got != w {
+			t.Fatalf("failures=%d: got %v, want %v", i+1, got, w)
+		}
+	}
+}

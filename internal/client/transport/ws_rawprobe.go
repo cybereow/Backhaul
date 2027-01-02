@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/musix/backhaul/config"
 	"github.com/musix/backhaul/internal/utils/handlers"
 	"github.com/musix/backhaul/internal/utils/network"
 )
@@ -290,8 +291,16 @@ func (c *WsTransport) rawProbeOnce(ctx context.Context, idx int) error {
 }
 
 // rawCaps is what this client reports to the server with its probe.
+// Only plain WS clients support in-place hcRawSwitch offload; WSS clients
+// (including those connecting through a TLS-terminating CDN to a WS origin)
+// must not advertise CapRawSpliceOffload or the origin will send RAW3O| /
+// hcRawSwitch frames that the WSS client rejects as a protocol error.
 func (c *WsTransport) rawCaps() byte {
-	return handlers.CapRawResume | handlers.CapRawReplay | handlers.CapRawSpliceOffload
+	caps := byte(handlers.CapRawResume | handlers.CapRawReplay)
+	if c.config.Mode == config.WS {
+		caps |= handlers.CapRawSpliceOffload
+	}
+	return caps
 }
 
 // resumeRawFlow runs the client's side of a move: the server has handed this

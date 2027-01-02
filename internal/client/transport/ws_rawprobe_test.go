@@ -235,3 +235,18 @@ func TestRawProbeWakesImmediatelyOnControlReestablish(t *testing.T) {
 	}
 	t.Fatalf("triggerRawProbe did not run second probe promptly (attempts=%d)", attempts.Load())
 }
+
+func TestRawCapsOnlyAdvertisesOffloadOnWS(t *testing.T) {
+	wsClient := &WsTransport{config: &WsConfig{Mode: config.WS}}
+	if got := wsClient.rawCaps(); got&handlers.CapRawSpliceOffload == 0 {
+		t.Fatalf("WS client rawCaps() = 0x%02x, want CapRawSpliceOffload set", got)
+	}
+	wssClient := &WsTransport{config: &WsConfig{Mode: config.WSS}}
+	got := wssClient.rawCaps()
+	if got&handlers.CapRawSpliceOffload != 0 {
+		t.Fatalf("WSS client rawCaps() = 0x%02x, must not advertise CapRawSpliceOffload", got)
+	}
+	if got&(handlers.CapRawResume|handlers.CapRawReplay) != (handlers.CapRawResume | handlers.CapRawReplay) {
+		t.Fatalf("WSS client rawCaps() = 0x%02x, must keep CapRawResume|CapRawReplay", got)
+	}
+}

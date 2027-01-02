@@ -228,7 +228,36 @@ func (s *WsTransport) runRawResumableFlow(
 	<-sw.DoneWait()
 }
 
+// rawRotateRetryDelay computes exponential backoff for consecutive failed
+// planned-move cycles, bounded dynamically by maxAge/2 so a stuck flow does
+// not hammer the shared tunnel pool every moveRetry forever.
+func rawRotateRetryDelay(base, maxAge time.Duration, failures int) time.Duration {
+	if base <= 0 {
+		base = moveRetry
+	}
+	capDelay := base
+	if maxAge > 0 && maxAge/2 > capDelay {
+		capDelay = maxAge / 2
+	}
+	if failures <= 1 {
+		return base
+	}
+	d := base
+	for i := 1; i < failures && d < capDelay; i++ {
+		if d > capDelay/2 {
+			d = capDelay
+			break
+		}
+		d *= 2
+	}
+	if d > capDelay {
+		return capDelay
+	}
+	return d
+}
+
 func (s *WsTransport) rawRotateLoop(ctx context.Context, f *rawResumableFlow) {
+	consecutiveFailures := 0
 	for {
 		born, epoch, _ := f.currentTunnel()
 		due := born.Add(rotateAge(s.config.MaxConnAge))
@@ -248,6 +277,7 @@ func (s *WsTransport) rawRotateLoop(ctx context.Context, f *rawResumableFlow) {
 		}
 
 		if f.currentEpoch() != epoch {
+			consecutiveFailures = 0
 			continue
 		}
 		if f.sw.RawOffloaded() {
@@ -258,10 +288,12 @@ func (s *WsTransport) rawRotateLoop(ctx context.Context, f *rawResumableFlow) {
 		for attempt := 0; attempt < 3; attempt++ {
 			if f.currentEpoch() != epoch {
 				err = nil
+				consecutiveFailures = 0
 				break
 			}
 			err = s.migrateRawFlow(ctx, f)
 			if err == nil {
+				consecutiveFailures = 0
 				s.moves.Add(1)
 				break
 			}
@@ -281,15 +313,17 @@ func (s *WsTransport) rawRotateLoop(ctx context.Context, f *rawResumableFlow) {
 		}
 
 		if err != nil {
+			consecutiveFailures++
 			if f.replay && !errors.Is(err, errNoTunnel) && time.Since(born) >= s.config.MaxConnAge {
 				f.sw.Suspend()
 			}
+			retryWait := rawRotateRetryDelay(moveRetry, s.config.MaxConnAge, consecutiveFailures)
 			select {
 			case <-ctx.Done():
 				return
 			case <-f.sw.DoneWait():
 				return
-			case <-time.After(moveRetry):
+			case <-time.After(retryWait):
 			}
 		}
 	}

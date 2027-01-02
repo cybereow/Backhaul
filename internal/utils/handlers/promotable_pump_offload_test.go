@@ -325,3 +325,45 @@ func TestPendingPrefixConnCloseWritePreservesRead(t *testing.T) {
 		t.Fatalf("read after CloseWrite = %q, err=%v; want %q", got, err, "xnext")
 	}
 }
+
+func TestFreezeUpCancellationRaceNeverLeavesPumpFrozen(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		appUser, appPump := net.Pipe()
+		tunPeer, tunPump := net.Pipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		p := NewPromotablePump(ctx, false, appPump, NewHalfCloseConn(tunPump), logrus.New(), nil, 0, false)
+		p.Start()
+
+		fctx, fcancel := context.WithTimeout(ctx, 100*time.Microsecond)
+		_, err := p.FreezeUp(fctx)
+		fcancel()
+
+		p.mu.Lock()
+		frozen, freezeReq := p.frozen, p.freezeReq
+		p.mu.Unlock()
+		if err != nil && (frozen || freezeReq) {
+			cancel()
+			appUser.Close()
+			tunPeer.Close()
+			t.Fatalf("iter %d: FreezeUp returned err=%v while leaving frozen=%v freezeReq=%v", i, err, frozen, freezeReq)
+		}
+		if err == nil && !frozen {
+			cancel()
+			appUser.Close()
+			tunPeer.Close()
+			t.Fatalf("iter %d: FreezeUp succeeded but frozen=false", i)
+		}
+		if err == nil {
+			if !p.Thaw() {
+				cancel()
+				appUser.Close()
+				tunPeer.Close()
+				t.Fatalf("iter %d: Thaw failed after successful FreezeUp", i)
+			}
+		}
+		cancel()
+		appUser.Close()
+		tunPeer.Close()
+		<-p.DoneWait()
+	}
+}
